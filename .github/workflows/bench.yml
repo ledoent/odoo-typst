@@ -1,0 +1,23 @@
+name: bench
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/bench.yml, "bench/**"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: RUN=ci bench/run.sh
+      - run: |
+          { echo "$(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $(uname -m)"; echo; cat bench/out/ci/table.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench/out
+          retention-days: 14

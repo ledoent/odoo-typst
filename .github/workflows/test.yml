@@ -1,0 +1,36 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  service:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked
+  module:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the module's tests in the official Odoo image against the service
+        run: |
+          docker build -q -t odoo-typst .
+          docker network create net
+          docker run -d --name db --network net -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo -e POSTGRES_DB=postgres postgres:16-alpine
+          docker create --name web odoo:20.0
+          docker cp -q web:/usr/lib/python3/dist-packages/odoo/addons/web/static ./web
+          docker run -d --name typst --network net -v "$PWD/web:/web:ro" odoo-typst
+          until docker exec db pg_isready -qh localhost -U odoo; do sleep 1; done
+          docker run --rm --network net -e HOST=db -e USER=odoo -e PASSWORD=odoo \
+            -e ODOO_TYPST_URL=http://typst:7777 -e ODOO_TYPST_REQUIRED=1 \
+            -v "$PWD/addons:/mnt/extra-addons:ro" odoo:20.0 odoo -d test -i base_report_typst \
+            --test-tags /base_report_typst --stop-after-init 2>&1 | tee test.log
+          grep -q ' 0 failed, 0 error(s) of ' test.log

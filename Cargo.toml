@@ -1,0 +1,52 @@
+[package]
+name = "odoo-typst"
+version = "0.2.0"
+edition = "2021"
+description = "HTML report to PDF renderer for Odoo, built on Typst"
+license = "LGPL-3.0"
+
+[[bin]]
+name = "odoo-typst"
+path = "src/main.rs"
+
+[lib]
+name = "odoo_typst"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+
+scraper = { version = "0.29", default-features = false }
+# These two must stay on the versions scraper uses: their types cross its API.
+selectors = "0.41"
+cssparser = "0.38"
+csscolorparser = "0.7"
+
+typst = "0.15"
+typst-layout = "0.15"
+typst-pdf = "0.15"
+typst-kit = { version = "0.15", default-features = false, features = ["scan-fonts", "embedded-fonts"] }
+comemo = "0.5"
+libc = "0.2"
+rustybuzz = "0.20"
+flate2 = "1"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+base64 = "0.22"
+percent-encoding = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# For trying things out: `cargo build --profile quick` relinks in seconds.
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true

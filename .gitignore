@@ -1,0 +1,4 @@
+target/
+compare/pdfs/
+__pycache__/
+*.pyc
