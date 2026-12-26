@@ -85,9 +85,11 @@ impl FontLibrary {
     fn families(&self, css: &[String]) -> Vec<String> {
         let book = self.store.book();
         let mut out: Vec<String> = Vec::new();
+        // Odoo's own names for some fonts have underscores: `Open_Sans`, `Noto_Sans_Mono`.
         let mut add = |name: &str| {
             let name = name.to_lowercase();
-            if book.contains_family(&name) && !out.contains(&name) {
+            let found = [name.replace('_', " "), name].into_iter().find(|n| book.contains_family(n));
+            if let Some(name) = found.filter(|n| !out.contains(n)) {
                 out.push(name);
             }
         };
@@ -275,5 +277,11 @@ mod tests {
             assert_eq!(error.to_string(), format!("no fonts in {dir}"));
         }
         assert!(FontLibrary::new(&[], false).is_ok());
+    }
+
+    #[test]
+    fn underscores_in_a_family_are_spaces() {
+        let fonts = FontLibrary::new(&[], false).unwrap();
+        assert_eq!(fonts.families(&["DejaVu_Sans_Mono".into()]), ["dejavu sans mono"]);
     }
 }

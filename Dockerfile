@@ -9,9 +9,11 @@ RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
 FROM debian:trixie-slim
 # Liberation for Arial, Helvetica and the like, DejaVu and Noto CJK as in Odoo's own image, and
-# the rest of Noto Sans for the scripts that Odoo's stylesheet loads from the network.
+# the rest of Noto Sans for the scripts that Odoo's stylesheet loads from the network. Roboto
+# because Debian's Odoo package, and so its image, only links to that package's files.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-cjk \
+        fonts-roboto-unhinted \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/odoo-typst /usr/local/bin/
 # Reports are set in the fonts and icons Odoo ships: mount its addons/web/static on /web.

@@ -25,12 +25,13 @@ jobs:
           docker build -q -t odoo-typst .
           docker network create net
           docker run -d --name db --network net -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo -e POSTGRES_DB=postgres postgres:16-alpine
-          docker create --name web odoo:20.0
-          docker cp -q web:/usr/lib/python3/dist-packages/odoo/addons/web/static ./web
-          docker run -d --name typst --network net -v "$PWD/web:/web:ro" odoo-typst
+          # -L: some of the fonts are links to files elsewhere in the image
+          docker run --rm -u 0 -v web:/web odoo:20.0 cp -rL /usr/lib/python3/dist-packages/odoo/addons/web/static/. /web/
+          docker run -d --name typst --network net -v web:/web:ro odoo-typst
           until docker exec db pg_isready -qh localhost -U odoo; do sleep 1; done
-          docker run --rm --network net -e HOST=db -e USER=odoo -e PASSWORD=odoo \
-            -e ODOO_TYPST_URL=http://typst:7777 -e ODOO_TYPST_REQUIRED=1 \
+          # Odoo's tests may only call localhost, so Odoo shares the service's network
+          docker run --rm --network container:typst -e HOST=db -e USER=odoo -e PASSWORD=odoo \
+            -e ODOO_TYPST_REQUIRED=1 \
             -v "$PWD/addons:/mnt/extra-addons:ro" odoo:20.0 odoo -d test -i base_report_typst \
             --test-tags /base_report_typst --stop-after-init 2>&1 | tee test.log
           grep -q ' 0 failed, 0 error(s) of ' test.log
