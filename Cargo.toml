@@ -3,7 +3,7 @@ name = "odoo-typst"
 version = "0.2.0"
 edition = "2021"
 description = "HTML report to PDF renderer for Odoo, built on Typst"
-license = "LGPL-3.0"
+license = "LGPL-3.0-or-later"
 
 [[bin]]
 name = "odoo-typst"

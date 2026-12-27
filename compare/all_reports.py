@@ -101,9 +101,10 @@ for report in reports:
 with open(out / f"{shard}.jsonl", "w") as log:
     for report in list(first.values())[shard::shards]:
         result = {"report": report.report_name}
-        env["ir.config_parameter"].sudo().set_str(
-            "report.url", os.environ.get("REPORT_URL", "http://localhost:8069")
-        )
+        ICP = env["ir.config_parameter"].sudo()
+        ICP.set_str("report.url", os.environ.get("REPORT_URL", "http://localhost:8069"))
+        # Or the reference would be Typst's own on a database that prints with it.
+        ICP.set_str("report.pdf_engine_default", "wkhtmltopdf")
         for engine, report_type in (
             ("wkhtmltopdf", "qweb-pdf"),
             ("typst", "qweb-pdf-typst"),

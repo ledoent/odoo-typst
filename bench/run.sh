@@ -3,7 +3,14 @@
 #
 #   bench/run.sh [engine ...]      wkhtmltopdf wkhtmltopdf-200 typst pdfkiln paper-muncher
 #
-# Needs only Docker. Results in bench/out/<time>. Paper Muncher has no arm64 build.
+# Needs Docker, curl and the network. Results in bench/out/<time>, and all of them from one
+# run: engines timed on different days say nothing about each other. Paper Muncher has no
+# arm64 build. The database and its files stay for the next run; to be rid of them:
+#
+#   docker rm -f typst-bench-db
+#   docker volume rm typst-bench-data typst-bench-web
+#   docker network rm typst-bench
+#
 # wkhtmltopdf waits a second on every print unless told otherwise; wkhtmltopdf-200 is told
 # 200 ms, the shortest wait that never lost a line in our tests.
 set -euo pipefail
@@ -16,11 +23,17 @@ MODULES+=,l10n_us,base_report_typst,base_report_paper_muncher
 SECCOMP=https://raw.githubusercontent.com/pdfkiln/pdfkiln/1.7.0/docker/seccomp.json
 ADDONS="$(cd ../addons && pwd)"
 RUN="out/${RUN:-$(date +%Y%m%d-%H%M%S)}"
-mkdir -p "$RUN"
+mkdir -p out && mkdir "$RUN"
 # Both run with --rm, so stopping them is all there is to do.
 cleanup() { docker stop -t 2 typst-bench-odoo typst-bench-service >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
+
+wait_for() { # command
+    for _ in $(seq 120); do "$@" >/dev/null 2>&1 && return; sleep 1; done
+    echo "gave up waiting for: $*" >&2
+    return 1
+}
 
 odoo() { # image, docker options --, odoo arguments
     local image=$1 options=()
@@ -32,11 +45,13 @@ odoo() { # image, docker options --, odoo arguments
 }
 
 docker network inspect typst-bench >/dev/null 2>&1 || docker network create typst-bench >/dev/null
-if ! docker inspect typst-bench-db >/dev/null 2>&1; then
+if docker inspect typst-bench-db >/dev/null 2>&1; then
+    docker start typst-bench-db >/dev/null
+else
     docker run -d --name typst-bench-db --network typst-bench -e POSTGRES_USER=odoo \
         -e POSTGRES_PASSWORD=odoo -e POSTGRES_DB=postgres postgres:16-alpine >/dev/null
-    until docker exec typst-bench-db pg_isready -qh localhost -U odoo; do sleep 1; done
 fi
+wait_for docker exec typst-bench-db pg_isready -qh localhost -U odoo
 docker build -q --target wkhtmltopdf -t typst-bench:wkhtmltopdf . >/dev/null
 if [ ! -s out/targets.json ]; then
     echo "installing Odoo with demo data"
@@ -45,9 +60,9 @@ if [ ! -s out/targets.json ]; then
     odoo typst-bench:wkhtmltopdf --rm -i -- shell -d bench --no-http <setup.py 2>out/setup.log |
         sed -n 's/^.*TARGETS //p' >out/targets.json
 fi
-# The fonts Odoo ships, for the Typst service.
+# The fonts Odoo ships, for the Typst service. Some are links to files elsewhere in the image.
 docker run --rm -u 0 -v typst-bench-web:/web odoo:20.0 \
-    cp -r /usr/lib/python3/dist-packages/odoo/addons/web/static/. /web/
+    cp -rL /usr/lib/python3/dist-packages/odoo/addons/web/static/. /web/
 
 anon() { # highest anonymous memory of a container so far, in MB, sampled inside it
     docker exec "$1" cat /tmp/anon 2>/dev/null || echo 0
@@ -57,6 +72,11 @@ watch_memory() {
         [ "$a" -gt "$m" ] && m=$a && echo $((m / 1048576)) >/tmp/anon; sleep 0.1; done'
 }
 
+{
+    echo "$(date -u +%F), $(docker info --format '{{.NCPU}} CPUs, {{.Architecture}}')"
+    echo "odoo-typst $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- .. || echo ' with changes')"
+    docker run --rm typst-bench:wkhtmltopdf sh -c 'odoo --version; wkhtmltopdf --version'
+} | tee "$RUN/versions.txt"
 for engine in "${ENGINES[@]}"; do
     echo "== $engine"
     image=${engine%-200} name=wkhtmltopdf delay= options=()
@@ -82,7 +102,7 @@ for engine in "${ENGINES[@]}"; do
         INSERT INTO ir_config_parameter (key, value) SELECT 'report.print_delay', '$delay' WHERE '$delay' <> ''"
     odoo "typst-bench:$image" -d --rm --name typst-bench-odoo ${options[@]+"${options[@]}"} \
         -- -d bench --max-cron-threads=0 >/dev/null
-    until docker exec typst-bench-odoo curl -fso /dev/null http://localhost:8069/web/login; do sleep 1; done
+    wait_for docker exec typst-bench-odoo curl -fso /dev/null http://localhost:8069/web/login
     watch_memory typst-bench-odoo
     docker cp -q client.py typst-bench-odoo:/tmp/ && docker cp -q out/targets.json typst-bench-odoo:/tmp/
     # Once to fill Odoo's own caches, then for the record.

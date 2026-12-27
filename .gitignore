@@ -1,4 +1,6 @@
 target/
+# Printed reports hold company data.
 compare/pdfs/
+bench/out/
 __pycache__/
 *.pyc

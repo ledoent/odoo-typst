@@ -1,75 +1,75 @@
 #!/usr/bin/env python3
-"""Compare two PDFs of the same report: where each word sits, and how pages look.
+"""Where two PDFs of a report drift apart: runs of words that moved by the same amount.
 
     compare.py wkhtmltopdf.pdf typst.pdf [OUT_DIR]
 
-Words are matched in reading order. Distances are in points. With OUT_DIR, a
-picture per page shows the reference, the new one, and the two overlaid (red is
-only in the reference, blue only in the new one).
+Words are matched in reading order, distances are in points. A jump in dy is where a height
+differs, a jump in dx where a width does. With OUT_DIR, a picture per page shows the
+reference, the new one, and the two overlaid (red is only in the reference, blue only in
+the new one).
 """
 
-import difflib
 import sys
+from collections import Counter
 from pathlib import Path
 
-import pymupdf as fitz
 import numpy as np
+import pymupdf
 from PIL import Image
-from pdfwords import words
+from pdfwords import pairs, read, score
 
-LIMIT = 6  # how many of the furthest words to list
+STEP = 0.7  # points that still count as the same amount
+LINES = 40
 
 
 def raster(page, dpi=110):
-    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
     return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
 
 
+def overlay(one, other):
+    """Both pages and the two over each other, side by side."""
+    x, y = raster(one), raster(other)
+    h, w = max(x.shape[0], y.shape[0]), max(x.shape[1], y.shape[1])
+    x, y = (
+        np.pad(i, ((0, h - i.shape[0]), (0, w - i.shape[1])), constant_values=255) for i in (x, y)
+    )
+    both = np.stack([y, np.maximum(x, y) // 2 + np.minimum(x, y) // 2, x], axis=2)
+    grey_x, grey_y = (np.repeat(i[:, :, None], 3, axis=2) for i in (x, y))
+    line = np.zeros((h, 3, 3), np.uint8)
+    return Image.fromarray(np.hstack([grey_x, line, grey_y, line, both]))
+
+
 def main():
-    ref, new = fitz.open(sys.argv[1]), fitz.open(sys.argv[2])
-    out = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-    print(f"pages: {len(ref)} and {len(new)}")
-    for n in range(min(len(ref), len(new))):
-        a, b = words(ref[n]), words(new[n])
-        matcher = difflib.SequenceMatcher(None, [w[0] for w in a], [w[0] for w in b], False)
-        same = [
-            (i + k, j + k) for i, j, size in matcher.get_matching_blocks() for k in range(size)
-        ]
-        pairs = [(a[i], b[j]) for i, j in same]
-        found_a, found_b = {i for i, _ in same}, {j for _, j in same}
-        lost = [w[0] for i, w in enumerate(a) if i not in found_a]
-        extra = [w[0] for j, w in enumerate(b) if j not in found_b]
-        dx = np.array([q[1] - p[1] for p, q in pairs])
-        dy = np.array([q[2] - p[2] for p, q in pairs])
-        print(f"page {n + 1}: {len(a)} words, {len(b)} new, {len(pairs)} matched")
-        if len(pairs):
-            for name, d in (("dx", dx), ("dy", dy)):
-                worst = d[np.abs(d).argmax()]
-                near = np.mean(np.abs(d) <= 1)
-                print(f"  {name}: median {np.median(d):+.2f}  worst {worst:+.2f}  within 1pt {near:.0%}")
-        if lost or extra:
-            print("  only in reference:", lost[:25])
-            print("  only in new:      ", extra[:25])
-        worst = sorted(pairs, key=lambda p: -max(abs(p[1][1] - p[0][1]), abs(p[1][2] - p[0][2])))
-        for p, q in worst[:LIMIT]:
-            if max(abs(q[1] - p[1]), abs(q[2] - p[2])) > 1:
-                print(f"    {p[0]!r:32} ({p[1]:.1f},{p[2]:.1f}) -> ({q[1]:.1f},{q[2]:.1f})")
-        for p, q in pairs:
-            if abs(p[3] - q[3]) > 0.15 or p[4] != q[4]:
-                print(f"    {p[0]!r}: size {p[3]} colour {p[4]:06x} -> {q[3]} {q[4]:06x}")
-                break
-        if out:
-            out.mkdir(parents=True, exist_ok=True)
-            x, y = raster(ref[n]), raster(new[n])
-            h, w = max(x.shape[0], y.shape[0]), max(x.shape[1], y.shape[1])
-            x, y = (
-                np.pad(i, ((0, h - i.shape[0]), (0, w - i.shape[1])), constant_values=255)
-                for i in (x, y)
-            )
-            overlay = np.stack([y, np.maximum(x, y) // 2 + np.minimum(x, y) // 2, x], axis=2)
-            grey_x, grey_y = (np.repeat(i[:, :, None], 3, axis=2) for i in (x, y))
-            line = np.zeros((h, 3, 3), np.uint8)
-            Image.fromarray(np.hstack([grey_x, line, grey_y, line, overlay])).save(out / f"page{n + 1}.png")
+    (pages, wanted), (pages2, got) = read(sys.argv[1]), read(sys.argv[2])
+    found = score(wanted, got)
+    print(f"pages: {pages} and {pages2}")
+    print(f"words: {found.total} and {len(got)}, {found.near1} within 1 pt, {found.near5} within 5 pt")
+    before, after = (Counter(w.text for w in side) for side in (wanted, got))
+    if before != after:
+        print("only in reference:", list(before - after)[:25])
+        print("only in new:      ", list(after - before)[:25])
+    runs = []
+    for a, b in pairs(wanted, got):
+        dx, dy, where = b.x - a.x, b.y - a.y, (a.page, b.page)
+        last = runs[-1] if runs else None
+        if last and last[0] == where and abs(last[1] - dx) < STEP and abs(last[2] - dy) < STEP:
+            last[4] += 1
+        else:
+            runs.append([where, dx, dy, a, 1])
+        if abs(a.size - b.size) > 0.15 or a.colour != b.colour:
+            print(f"  {a.text!r}: size {a.size} colour {a.colour:06x} -> {b.size} {b.colour:06x}")
+    for (page, page2), dx, dy, first, count in runs[:LINES]:
+        print(f"p{page + 1}->{page2 + 1} {first.x:6.1f} {first.y:6.1f}  dx {dx:+6.1f} dy {dy:+6.1f}  "
+              f"{count:4} words from {first.text[:30]!r}")
+    if len(runs) > LINES:
+        print(f"and {len(runs) - LINES} more runs")
+    if len(sys.argv) > 3:
+        out = Path(sys.argv[3])
+        out.mkdir(parents=True, exist_ok=True)
+        with pymupdf.open(sys.argv[1]) as ref, pymupdf.open(sys.argv[2]) as new:
+            for number, (one, other) in enumerate(zip(ref, new), 1):
+                overlay(one, other).save(out / f"page{number}.png")
 
 
 main()

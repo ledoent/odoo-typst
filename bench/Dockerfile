@@ -2,12 +2,13 @@
 FROM odoo:20.0 AS wkhtmltopdf
 
 FROM wkhtmltopdf AS pdfkiln
+ARG PDFKILN=1.7.0-1
 USER root
 # As its README says. The package replaces wkhtmltopdf.
 RUN curl -fsS https://apt.pdfkiln.org/pdfkiln-archive-keyring.asc -o /usr/share/keyrings/pdfkiln-archive-keyring.asc \
     && printf 'Types: deb\nURIs: https://apt.pdfkiln.org\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/pdfkiln-archive-keyring.asc\n' \
        > /etc/apt/sources.list.d/pdfkiln.sources \
-    && apt-get update && apt-get install -y pdfkiln && wkhtmltopdf --version | grep -q pdfkiln
+    && apt-get update && apt-get install -y "pdfkiln=$PDFKILN" && wkhtmltopdf --version | grep -q pdfkiln
 USER odoo
 
 FROM wkhtmltopdf AS paper-muncher
