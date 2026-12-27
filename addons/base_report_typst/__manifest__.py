@@ -7,4 +7,5 @@
     "author": "Ledo Enterprises",
     "website": "https://github.com/ledoent/odoo-typst",
     "license": "LGPL-3",
+    "uninstall_hook": "uninstall_hook",
 }

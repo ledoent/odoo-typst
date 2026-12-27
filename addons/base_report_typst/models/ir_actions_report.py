@@ -1,7 +1,6 @@
 # Copyright 2026 Ledo Enterprises
 # License LGPL-3.0 or later (https://www.gnu.org/licenses/lgpl).
 import base64
-import functools
 import io
 import itertools
 import logging
@@ -36,13 +35,16 @@ DEFAULT_URL = "http://127.0.0.1:7777"
 HEALTH_TIMEOUT = 3
 RENDER_TIMEOUT = 300
 
-# Values a report template can set on its <html> tag, and what they replace.
+# Values a report template can set on its <html> tag, and what they replace. Lengths are in
+# millimetres unless they say otherwise, as they are for wkhtmltopdf.
 PAPERFORMAT_OVERRIDES = {
     "data-report-margin-top": "margin_top",
     "data-report-margin-bottom": "margin_bottom",
     "data-report-header-spacing": "header_spacing",
     "data-report-dpi": "dpi",
 }
+NUMBER = re.compile(r"(\d+\.?\d*|\.\d+)\s*(mm|cm|in|pt|)", re.IGNORECASE)
+MILLIMETRES = {"": 1, "mm": 1, "cm": 10, "in": 25.4, "pt": 25.4 / 72}
 PAPERFORMAT_FIELDS = (
     "format",
     "orientation",
@@ -69,24 +71,6 @@ NO_PAPERFORMAT = {
 }
 
 
-# /web/assets/<hash>/<name>, or /web/assets/<website>/<hash>/<name>
-HASHED_BUNDLE = re.compile(r"/web/assets/(\d+/)?[0-9a-f]{7,}/")
-
-
-def _fetch_stylesheet(target, environ):
-    status, _content_type, body = fetch(target, environ)
-    if status != 200:
-        raise LookupError(f"{target} answered {status}")
-    return body.decode()
-
-
-@functools.lru_cache(maxsize=32)
-def _fetch_bundle(dbname, host, target):
-    """A stylesheet bundle. Its URL has a hash of its content, so it is safe to keep."""
-    environ = {"HTTP_HOST": host, "HTTP_X_ODOO_DATABASE": dbname}
-    return _fetch_stylesheet(target, environ)
-
-
 class IrActionsReport(models.Model):
     _inherit = "ir.actions.report"
 
@@ -95,7 +79,6 @@ class IrActionsReport(models.Model):
         ondelete={"qweb-pdf-typst": "set qweb-pdf"},
     )
 
-    @api.model
     def _get_typst_url(self):
         return (
             self.env["ir.config_parameter"].sudo().get_str("report.typst_url")
@@ -107,15 +90,18 @@ class IrActionsReport(models.Model):
     def get_pdf_engine_state(self, engine_name):
         if engine_name != ENGINE:
             return super().get_pdf_engine_state(engine_name)
-        url = self._get_typst_url()
         try:
-            requests.get(f"{url}/health", timeout=HEALTH_TIMEOUT).raise_for_status()
-        except requests.RequestException as error:
-            _logger.warning(
-                "The odoo-typst service at %s does not answer: %s", url, error
+            response = requests.get(
+                f"{self._get_typst_url()}/health", timeout=HEALTH_TIMEOUT
             )
+            response.raise_for_status()
+            known = response.json().get("status") == "ok"
+        except (requests.RequestException, ValueError, AttributeError) as error:
+            _logger.warning("The odoo-typst service does not answer: %s", error)
             return "broken"
-        return "ok"
+        if not known:
+            _logger.warning("Something else answers at the address of odoo-typst")
+        return "ok" if known else "broken"
 
     def _run_pdf_engine(
         self, engine_name, html, report_ref=False, landscape=False, **kwargs
@@ -159,9 +145,8 @@ class IrActionsReport(models.Model):
                 specific_paperformat_args=specific_paperformat_args,
                 **kwargs,
             )
-        paperformat = (
-            self._get_report(report_ref) if report_ref else self
-        ).get_paperformat()
+        report = self._get_report(report_ref) if report_ref else self
+        paperformat = report.get_paperformat()
         return self._typst_render(
             bodies,
             header,
@@ -169,7 +154,6 @@ class IrActionsReport(models.Model):
             self._typst_paperformat(paperformat, landscape, specific_paperformat_args),
         )[0]
 
-    @api.model
     def _typst_paperformat(self, paperformat, landscape=False, overrides=None):
         overrides = overrides or {}
         values = (
@@ -177,15 +161,30 @@ class IrActionsReport(models.Model):
             if paperformat
             else dict(NO_PAPERFORMAT)
         )
+        if values["format"] == "custom" and not (
+            values["page_width"] and values["page_height"]
+        ):
+            values["format"] = "A4"  # as wkhtmltopdf has it
         for attribute, field in PAPERFORMAT_OVERRIDES.items():
-            if attribute in overrides:
-                values[field] = float(overrides[attribute])
+            value = str(overrides.get(attribute, "")).strip()
+            if not value:
+                continue
+            number = NUMBER.fullmatch(value)
+            if not number:
+                raise UserError(
+                    self.env._(
+                        "The report has a value for %(attribute)s that is not a "
+                        "number: %(value)s",
+                        attribute=attribute,
+                        value=value,
+                    )
+                )
+            values[field] = float(number[1]) * MILLIMETRES[number[2].lower()]
         if landscape or (landscape is None and overrides.get("data-report-landscape")):
             values["orientation"] = "Landscape"
         # Unset selections are False here, and the service expects text or nothing.
         return {name: value for name, value in values.items() if value is not False}
 
-    @api.model
     def _typst_render(self, bodies, header, footer, paperformat):
         """Send the pages to the service.
 
@@ -199,48 +198,51 @@ class IrActionsReport(models.Model):
             footer, "minimal_layout_report_footers", len(bodies)
         )
         with ExitStack() as stack:
-            environ = self._typst_environ(stack)
+            asked_by = self._typst_headers(stack)
             stylesheets, images = {}, {}
 
             def prepare(page):
-                return page and self._typst_inline(page, stylesheets, images, environ)
+                if not page or not page.strip():
+                    return page
+                return self._typst_inline(page, stylesheets, images, asked_by)
 
             payload = {
                 "documents": [
                     {"body": prepare(b), "header": prepare(h), "footer": prepare(f)}
                     for b, h, f in zip(bodies, headers, footers, strict=True)
                 ],
-                "stylesheets": stylesheets,
+                "stylesheets": {k: v for k, v in stylesheets.items() if v is not None},
                 "paperformat": paperformat,
             }
-        url = self._get_typst_url()
+        failed = self.env._("The PDF could not be created.")
         try:
             response = requests.post(
-                f"{url}/render", json=payload, timeout=RENDER_TIMEOUT
+                f"{self._get_typst_url()}/render", json=payload, timeout=RENDER_TIMEOUT
             )
+        except requests.ReadTimeout as error:
+            _logger.error("The odoo-typst service takes too long: %s", error)
+            reason = self.env._(
+                "The Typst service did not finish in %s seconds.", RENDER_TIMEOUT
+            )
+            raise UserError(f"{failed} {reason}") from error
         except requests.RequestException as error:
-            _logger.error("The odoo-typst service at %s failed: %s", url, error)
-            raise UserError(
-                self.env._(
-                    "The PDF could not be created: "
-                    "the Typst service at %s does not answer.",
-                    url,
-                )
-            ) from error
-        if response.status_code != 200:
-            _logger.error(
-                "odoo-typst answered %s: %s", response.status_code, response.text
+            _logger.error("The odoo-typst service failed: %s", error)
+            reason = self.env._("The Typst service does not answer.")
+            raise UserError(f"{failed} {reason}") from error
+        pages = response.headers.get("X-Document-Pages")
+        if response.status_code == 200 and pages:
+            return response.content, [int(n) for n in pages.split(",")]
+        text = response.text[:1000]
+        _logger.error("odoo-typst answered %s: %s", response.status_code, text)
+        if response.status_code == 422:  # it says what is wrong with the report
+            reason = self.env._("The Typst service reports: %s", text)
+        else:
+            reason = self.env._(
+                "The Typst service gave an unexpected answer (%s).",
+                response.status_code,
             )
-            raise UserError(
-                self.env._(
-                    "The PDF could not be created. The Typst service reports: %s",
-                    response.text[:1000],
-                )
-            )
-        pages = [int(n) for n in response.headers["X-Document-Pages"].split(",")]
-        return response.content, pages
+        raise UserError(f"{failed} {reason}")
 
-    @api.model
     def _typst_split(self, page, box_id, count):
         """Give every record its own header or footer page.
 
@@ -255,37 +257,32 @@ class IrActionsReport(models.Model):
         if not boxes:
             return [page] * count
         box, children, pages = boxes[0], list(boxes[0]), []
+        box.text = None
+        for child in children:
+            child.tail = None
         for index in range(count):
-            for child in list(box):
-                box.remove(child)
-            if index < len(children):
-                box.append(children[index])
-                pages.append(lxml.html.tostring(root, encoding="unicode"))
-            else:
-                pages.append(None)
+            box[:] = children[index : index + 1]
+            has_own = index < len(children)
+            pages.append(
+                lxml.html.tostring(root, encoding="unicode") if has_own else None
+            )
         return pages
 
-    @api.model
-    def _typst_environ(self, stack):
+    def _typst_headers(self, stack):
         """Who asks for the images: this user, in a session for this print only."""
-        host = self._typst_host()
+        # A `dbfilter` can choose the database by the host.
+        host = urlsplit(self._get_report_url()).netloc or "localhost"
         if not (request and request.db):
-            return {"HTTP_HOST": host, "HTTP_X_ODOO_DATABASE": self.env.cr.dbname}
+            return {"Host": host, "X-Odoo-Database": self.env.cr.dbname}
         session = session_store().new()
-        session.update({**request.session, "debug": "", "_trace_disable": True})
+        session.update({**request.session, "_trace_disable": True})
         if session.uid:
             update_session_token(session, self.env)
         session_store().save(session)
         stack.callback(session_store().delete, session)
-        return {"HTTP_HOST": host, "HTTP_COOKIE": f"session_id={session.sid}"}
+        return {"Host": host, "Cookie": f"session_id={session.sid}"}
 
-    @api.model
-    def _typst_host(self):
-        """The host to ask for. A ``dbfilter`` can choose the database by it."""
-        return urlsplit(self._get_report_url()).netloc or "localhost"
-
-    @api.model
-    def _typst_inline(self, page, stylesheets, images, environ):
+    def _typst_inline(self, page, stylesheets, images, headers):
         """Fetch a page's stylesheets, and put its images in.
 
         The service opens no URLs. ``stylesheets`` and ``images`` hold what was
@@ -296,24 +293,13 @@ class IrActionsReport(models.Model):
         base = next(iter(root.xpath("//base/@href")), self._get_report_url())
         for link in root.xpath("//link[@rel='stylesheet'][@href]"):
             target = self._typst_local_target(base, link.get("href"))
-            if not target:
+            if target and target not in stylesheets:
+                stylesheets[target] = self._typst_stylesheet(target, headers)
+            if target and stylesheets[target] is not None:
+                link.set("href", target)
+            else:
                 _logger.warning("Stylesheet left out of a report: %s", link.get("href"))
                 link.drop_tree()
-                continue
-            link.set("href", target)
-            if target not in stylesheets:
-                try:
-                    if HASHED_BUNDLE.match(target):
-                        stylesheets[target] = _fetch_bundle(
-                            self.env.cr.dbname, self._typst_host(), target
-                        )
-                    else:
-                        stylesheets[target] = _fetch_stylesheet(target, environ)
-                except LookupError as error:
-                    # Without its styles a report is unreadable, so do not print it.
-                    raise UserError(
-                        self.env._("The PDF could not be created: %s", error)
-                    ) from error
         for script in root.xpath("//script"):
             script.drop_tree()
         for img in root.xpath("//img[@src]"):
@@ -321,11 +307,10 @@ class IrActionsReport(models.Model):
             if not src or src.startswith("data:"):
                 continue
             if src not in images:
-                images[src] = self._typst_image(base, src, environ)
+                images[src] = self._typst_image(base, src, headers)
             img.set("src", images[src])
         return lxml.html.tostring(root, encoding="unicode")
 
-    @api.model
     def _typst_local_target(self, base, url):
         """Path and query of ``url`` if it is on this server, else ``None``.
 
@@ -336,10 +321,26 @@ class IrActionsReport(models.Model):
         parts = urlsplit(urljoin(base, url))
         if parts.netloc not in {urlsplit(base).netloc, urlsplit(public).netloc}:
             return None
-        return parts.path + (f"?{parts.query}" if parts.query else "")
+        path = "/" + parts.path.lstrip("/")
+        return path + (f"?{parts.query}" if parts.query else "")
 
-    @api.model
-    def _typst_image(self, base, src, environ):
+    def _typst_stylesheet(self, target, headers):
+        """The text of a stylesheet, or nothing if there is none."""
+        status, _content_type, body = fetch(target, headers)
+        if status == 200:
+            return body.decode(errors="replace")
+        if target.startswith("/web/assets/"):
+            # Without Odoo's own styles a report is unreadable, so do not print it.
+            raise UserError(
+                self.env._(
+                    "The PDF could not be created: %(address)s answered %(status)s.",
+                    address=target,
+                    status=status,
+                )
+            )
+        return None
+
+    def _typst_image(self, base, src, headers):
         """The image as a ``data:`` address, or nothing if it cannot be read."""
         target = self._typst_local_target(base, src)
         if not target:
@@ -347,13 +348,12 @@ class IrActionsReport(models.Model):
                 "Image left out of a report, it is on another server: %s", src
             )
             return ""
-        status, content_type, body = fetch(target, environ)
+        status, content_type, body = fetch(target, headers)
         if status != 200:
             _logger.warning("Image left out of a report: %s answered %s", src, status)
             return ""
         return f"data:{content_type};base64,{base64.b64encode(body).decode()}"
 
-    @api.model
     def _typst_add_outlines(self, content, pages, res_ids):
         """Mark where each record starts.
 
@@ -365,10 +365,11 @@ class IrActionsReport(models.Model):
             return content
         starts, first_page = [], 0
         for index, (res_id, count) in enumerate(zip(res_ids, pages, strict=True)):
-            if not index or res_id is None or res_id != res_ids[index - 1]:
+            if not index or res_id != res_ids[index - 1]:
                 starts.append(first_page)
             first_page += count
-        if len(starts) < 2 or len(starts) == first_page:
+        # With one page for each record, core needs no outline.
+        if len(starts) in (1, first_page):
             return content
         reader, writer = PdfFileReader(io.BytesIO(content)), PdfFileWriter()
         writer.clone_reader_document_root(reader)

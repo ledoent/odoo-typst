@@ -8,59 +8,41 @@ worker prints at the same time there is none left. Core's Paper Muncher engine
 avoids that by calling the WSGI application directly. So does this.
 """
 
-import sys
 import threading
-from io import BytesIO
-from urllib.parse import unquote
+
+from werkzeug.test import Client, ClientRedirectError
 
 from odoo.http.router import root
 from odoo.http.server_log import reset_thread_info, run_in_isolated_context
 
 
-def fetch(target, environ=None):
-    """GET ``target`` (path and query).
+def fetch(target, headers):
+    """GET ``target`` (path and query), following redirects.
 
+    :param headers: at least the ``Host``
     :returns: ``(status, content type, body)``
     """
     if not hasattr(threading.current_thread(), "query_count"):
         reset_thread_info()  # set by the HTTP server, but not in crons and shells
-    return run_in_isolated_context(_fetch, target, environ or {})
+    return run_in_isolated_context(_fetch, target, headers)
 
 
-def _fetch(target, extra_environ):
-    path, _, query = target.partition("?")
-    environ = {
-        "REQUEST_METHOD": "GET",
-        "SCRIPT_NAME": "",
-        "PATH_INFO": unquote(path, "latin-1"),
-        "QUERY_STRING": query,
-        "REQUEST_URI": target,
-        "RAW_URI": target,
-        "SERVER_PROTOCOL": "HTTP/1.0",
-        "HTTP_HOST": "localhost",
-        "wsgi.version": (1, 0),
-        "wsgi.url_scheme": "http",
-        "wsgi.input": BytesIO(),
-        "wsgi.errors": sys.stderr,
-        "wsgi.multithread": False,
-        "wsgi.multiprocess": False,
-        "wsgi.run_once": False,
-        **extra_environ,
-    }
-    status, headers = 0, {}
-
-    def start_response(status_line, header_list, exc_info=None):
-        nonlocal status, headers
-        status = int(status_line.partition(" ")[0])
-        headers = {name.lower(): value for name, value in header_list}
-
-    chunks = root(environ, start_response)
+def _fetch(target, headers):
+    # With cookies of its own, the client would drop the one in the headers.
+    client = Client(root, use_cookies=False)
+    base_url = f"http://{headers['Host']}"
     try:
-        body = b"".join(chunks)
-    finally:
-        if hasattr(chunks, "close"):
-            chunks.close()
-    if sendfile := headers.get("x-sendfile"):
+        response = client.get(
+            target,
+            base_url=base_url,
+            headers=headers,
+            follow_redirects=True,
+            buffered=True,
+        )
+    except (ClientRedirectError, RuntimeError):
+        return 302, "", b""  # to another server, or in circles
+    body = response.data
+    if sendfile := response.headers.get("X-Sendfile"):
         with open(sendfile, "rb") as file:
             body = file.read()
-    return status, headers.get("content-type", ""), body
+    return response.status_code, response.headers.get("Content-Type", ""), body
