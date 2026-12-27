@@ -1,17 +1,13 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderName, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 
 use odoo_typst::fonts::FontLibrary;
 use odoo_typst::renderer::Renderer;
+use odoo_typst::server;
 use odoo_typst::types::RenderRequest;
 
 const USAGE: &str = "\
@@ -23,9 +19,6 @@ ODOO_TYPST_BIND   address to listen on instead of 127.0.0.1
 ODOO_TYPST_FONTS  font directories, separated by ':', searched before the system's
 ODOO_TYPST_SYSTEM_FONTS  0 to use only those";
 
-/// Reports with embedded images are large; the default limit is 2 MB.
-const MAX_REQUEST: usize = 256 * 1024 * 1024;
-
 fn renderer() -> Result<Renderer> {
     let dirs: Vec<PathBuf> = std::env::var_os("ODOO_TYPST_FONTS")
         .map(|v| std::env::split_paths(&v).filter(|dir| !dir.as_os_str().is_empty()).collect())
@@ -35,48 +28,20 @@ fn renderer() -> Result<Renderer> {
     Ok(Renderer::new(fonts))
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
-}
-
-async fn render(State(renderer): State<Arc<Renderer>>, Json(req): Json<RenderRequest>) -> Response {
-    let started = std::time::Instant::now();
-    let documents = req.documents.len();
-    let result = tokio::task::spawn_blocking(move || renderer.render(&req)).await;
-    let rendered = match result {
-        Ok(Ok(rendered)) => rendered,
-        Ok(Err(error)) => {
-            warn!("render failed: {error:#}");
-            return (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")).into_response();
-        }
-        Err(_) => {
-            warn!("render panicked");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "the renderer crashed").into_response();
-        }
-    };
-    for warning in &rendered.warnings {
-        warn!("{warning}");
-    }
-    let pages: Vec<String> = rendered.pages.iter().map(usize::to_string).collect();
-    info!(
-        "{documents} document(s), {} page(s), {} ms",
-        rendered.pages.iter().sum::<usize>(),
-        started.elapsed().as_millis()
-    );
-    (
-        [
-            (header::CONTENT_TYPE, "application/pdf".to_string()),
-            (HeaderName::from_static("x-document-pages"), pages.join(",")),
-            (HeaderName::from_static("x-render-warnings"), rendered.warnings.len().to_string()),
-        ],
-        rendered.pdf,
-    )
-        .into_response()
-}
-
 fn read_request(path: &str) -> Result<RenderRequest> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
     serde_json::from_str(&text).with_context(|| format!("{path} is not a render request"))
+}
+
+/// Until someone asks the service to stop. As the first process of a container it would
+/// otherwise ignore the request. The prints under way are finished first.
+async fn stopped() {
+    let mut terminate = signal(SignalKind::terminate()).expect("can listen for SIGTERM");
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    info!("stopping");
 }
 
 #[tokio::main]
@@ -112,13 +77,9 @@ async fn main() -> Result<()> {
     };
     let bind = std::env::var("ODOO_TYPST_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let address = SocketAddr::new(bind.parse().context("ODOO_TYPST_BIND is not an address")?, port);
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/render", post(render))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST))
-        .with_state(Arc::new(renderer()?));
+    let app = server::app(renderer()?);
     let listener = tokio::net::TcpListener::bind(address).await?;
     info!("listening on {address}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app).with_graceful_shutdown(stopped()).await?;
     Ok(())
 }

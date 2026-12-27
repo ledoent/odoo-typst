@@ -25,7 +25,7 @@ const SIZES: &[(&str, f64, f64)] = &[
     ("B6", 125.0, 176.0),
     ("B7", 88.0, 125.0),
     ("B8", 62.0, 88.0),
-    ("B9", 44.0, 62.0),
+    ("B9", 33.0, 62.0),
     ("B10", 31.0, 44.0),
     ("C5E", 163.0, 229.0),
     ("Comm10E", 105.0, 241.0),
@@ -83,6 +83,9 @@ pub fn page(pf: &PaperFormat) -> Result<Page, String> {
     let dpi = if pf.dpi > 0.0 { pf.dpi } else { 96.0 };
     let per_inch = if pf.disable_shrinking { dpi } else { dpi * 1.25 };
     let viewport = (content / 25.4 * per_inch).floor();
+    if viewport < 1.0 {
+        return Err("the page is too narrow for its margins".into());
+    }
     Ok(Page {
         width: w * MM,
         height: h * MM,
@@ -139,5 +142,7 @@ mod tests {
     fn nonsense_is_an_error_not_a_guess() {
         assert!(page(&PaperFormat { format: "A99".into(), ..letter() }).is_err());
         assert!(page(&PaperFormat { margin_left: 300.0, ..letter() }).is_err());
+        // Less than a pixel is left.
+        assert!(page(&PaperFormat { margin_left: 215.8, ..letter() }).is_err());
     }
 }

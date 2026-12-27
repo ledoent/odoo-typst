@@ -5,6 +5,7 @@ pub mod emit;
 pub mod fonts;
 pub mod odoo;
 pub mod renderer;
+pub mod server;
 pub mod style;
 pub mod table;
 pub mod types;
