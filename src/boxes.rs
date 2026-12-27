@@ -36,7 +36,11 @@ pub enum Kind {
 }
 
 pub enum Item {
-    Text { text: String, style: Rc<Style>, href: Option<Rc<str>> },
+    Text {
+        text: String,
+        style: Rc<Style>,
+        href: Option<Rc<str>>,
+    },
     Break,
     /// An empty line's height.
     Strut,
@@ -44,7 +48,10 @@ pub enum Item {
     Atomic(Box<BoxNode>),
     /// `<span class="page">` / `<span class="topage">`, which wkhtmltopdf pages
     /// fill in from JavaScript.
-    Page { style: Rc<Style>, total: bool },
+    Page {
+        style: Rc<Style>,
+        total: bool,
+    },
 }
 
 pub struct ImageBox {
@@ -125,8 +132,7 @@ pub fn build(
             },
         }
     }
-    let mut builder =
-        Builder { cascade: Cascade::new(all), root_font: 16.0, assets, warnings };
+    let mut builder = Builder { cascade: Cascade::new(all), root_font: 16.0, assets, warnings };
     let root = doc.root_element();
     let style = Rc::new(builder.style(root, &Style::default(), Pseudo::None));
     builder.root_font = style.font_size;
@@ -177,13 +183,7 @@ impl Builder<'_> {
         BoxNode { style, kind, marker, intrinsic: MemCell::new(None) }
     }
 
-    fn children(
-        &mut self,
-        el: ElementRef,
-        style: &Rc<Style>,
-        flow: &mut Flow,
-        href: &Option<Rc<str>>,
-    ) {
+    fn children(&mut self, el: ElementRef, style: &Rc<Style>, flow: &mut Flow, href: &Option<Rc<str>>) {
         self.generated(el, style, Pseudo::Before, flow);
         for child in el.children() {
             match child.value() {
@@ -222,13 +222,7 @@ impl Builder<'_> {
         }
     }
 
-    fn element(
-        &mut self,
-        el: ElementRef,
-        parent: &Rc<Style>,
-        flow: &mut Flow,
-        href: &Option<Rc<str>>,
-    ) {
+    fn element(&mut self, el: ElementRef, parent: &Rc<Style>, flow: &mut Flow, href: &Option<Rc<str>>) {
         let style = Rc::new(self.style(el, parent, Pseudo::None));
         if style.display == Display::None {
             return;
@@ -254,8 +248,7 @@ impl Builder<'_> {
 
         match style.display {
             Display::Inline if tag != "img" && tag != "svg" => {
-                let has_box = style.background.visible()
-                    || style.border.iter().any(|b| b.used() > 0.0);
+                let has_box = style.background.visible() || style.border.iter().any(|b| b.used() > 0.0);
                 if has_box {
                     let node = self.node(el, style, href);
                     return flow.inline.push(Item::Atomic(Box::new(node)));
@@ -292,12 +285,7 @@ impl Builder<'_> {
         }
     }
 
-    fn flex_items(
-        &mut self,
-        el: ElementRef,
-        style: &Rc<Style>,
-        href: &Option<Rc<str>>,
-    ) -> Vec<BoxNode> {
+    fn flex_items(&mut self, el: ElementRef, style: &Rc<Style>, href: &Option<Rc<str>>) -> Vec<BoxNode> {
         let mut items = Vec::new();
         for child in el.children() {
             let mut flow = Flow::default();
@@ -695,7 +683,11 @@ fn transform(text: &str, transform: Transform) -> String {
                 .flat_map(|c| {
                     let upper = at_start && c.is_alphabetic();
                     at_start = c.is_whitespace();
-                    if upper { c.to_uppercase().collect::<Vec<_>>() } else { vec![c] }
+                    if upper {
+                        c.to_uppercase().collect::<Vec<_>>()
+                    } else {
+                        vec![c]
+                    }
                 })
                 .collect()
         }
@@ -808,8 +800,19 @@ fn alphabetic(mut n: usize, first: u8) -> String {
 
 fn roman(mut n: usize) -> String {
     const DIGITS: &[(usize, &str)] = &[
-        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
-        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
     ];
     let mut out = String::new();
     for (value, digits) in DIGITS {
@@ -858,9 +861,7 @@ mod tests {
                         })
                         .collect(),
                 ),
-                Kind::Table(t) => {
-                    t.rows.iter().flat_map(|r| &r.cells).for_each(|c| walk(&c.node, out))
-                }
+                Kind::Table(t) => t.rows.iter().flat_map(|r| &r.cells).for_each(|c| walk(&c.node, out)),
                 Kind::Image(_) => out.push("img".into()),
             }
         }
@@ -906,7 +907,12 @@ mod tests {
     #[test]
     fn unusable_images_are_reported() {
         let (mut assets, mut warnings) = (Assets::default(), Warnings::default());
-        build("<img src='/web/image/1'><img src='data:image/png;base64,AAAA'>", &|_| None, &mut assets, &mut warnings);
+        build(
+            "<img src='/web/image/1'><img src='data:image/png;base64,AAAA'>",
+            &|_| None,
+            &mut assets,
+            &mut warnings,
+        );
         assert_eq!(warnings.0.len(), 2);
         assert!(assets.files.is_empty());
     }

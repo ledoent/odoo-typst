@@ -131,7 +131,13 @@ impl Emitter<'_> {
     }
 
     /// An inline-block or image inside a line.
-    pub(super) fn atomic(&mut self, node: &BoxNode, parent: &Style, strut: (f32, f32), avail: f32) -> String {
+    pub(super) fn atomic(
+        &mut self,
+        node: &BoxNode,
+        parent: &Style,
+        strut: (f32, f32),
+        avail: f32,
+    ) -> String {
         let s = node.style.clone();
         let margin = |i: usize| s.margin[i].map_or(0.0, |m| m.resolve(avail));
         let width = self.fit(node, avail, avail);
@@ -380,7 +386,8 @@ impl Emitter<'_> {
         if let Some(alt) = &image.alt {
             let mut text = String::new();
             if self.text_width(alt, s) <= w - 2.0 && self.faces.face(s).height(s) <= h {
-                let plain = Style { line_height: LineHeight::Normal, valign: VAlign::Baseline, ..s.clone() };
+                let plain =
+                    Style { line_height: LineHeight::Normal, valign: VAlign::Baseline, ..s.clone() };
                 text = self.text(alt, &plain, (0.0, 0.0));
             }
             // As thin as a viewer can draw it, in light grey.
@@ -390,7 +397,8 @@ impl Emitter<'_> {
                 self.pt(h)
             );
         }
-        let fit = if image.stretch || s.width.is_some() && s.height.is_some() { "stretch" } else { "contain" };
+        let fit =
+            if image.stretch || s.width.is_some() && s.height.is_some() { "stretch" } else { "contain" };
         format!(
             "image({}, width: {}, height: {}, fit: \"{fit}\")\n",
             literal(&image.path),

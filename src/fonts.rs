@@ -12,9 +12,7 @@ use anyhow::{ensure, Result};
 use rustybuzz::UnicodeBuffer;
 use typst::foundations::Bytes;
 use typst::layout::Abs;
-use typst::text::{
-    Font, FontInstance, FontStretch, FontStyle, FontVariant, FontVariations, FontWeight,
-};
+use typst::text::{Font, FontInstance, FontStretch, FontStyle, FontVariant, FontVariations, FontWeight};
 use typst_kit::fonts::{self, FontStore};
 
 use crate::style::{whole, LineHeight, Style};
@@ -22,11 +20,22 @@ use crate::woff;
 
 /// What the CSS generic families, and the ones browsers alias, stand for.
 const GENERIC: &[(&str, &[&str])] = &[
-    ("sans-serif", &[
-        "Liberation Sans", "DejaVu Sans", "Arial", "Helvetica", "Noto Sans CJK JP", "Noto Sans CJK SC",
-    ]),
+    (
+        "sans-serif",
+        &[
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Arial",
+            "Helvetica",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK SC",
+        ],
+    ),
     // The fonts Odoo's stylesheet would load from its own server for other scripts.
-    ("odoo unicode support noto", &["Noto Sans", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Telugu"]),
+    (
+        "odoo unicode support noto",
+        &["Noto Sans", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Telugu"],
+    ),
     ("arial", &["Arial", "Liberation Sans"]),
     ("helvetica", &["Helvetica", "Arial", "Liberation Sans"]),
     ("verdana", &["Verdana", "Liberation Sans", "DejaVu Sans"]),
@@ -150,11 +159,8 @@ impl Face {
         let mut run = String::new();
         let mut current = 0;
         for c in text.chars() {
-            let font = self
-                .instances
-                .iter()
-                .position(|f| f.ttf().glyph_index(c).is_some())
-                .unwrap_or(current);
+            let font =
+                self.instances.iter().position(|f| f.ttf().glyph_index(c).is_some()).unwrap_or(current);
             if font != current && !run.is_empty() {
                 total += shape(&self.instances[current], &run);
                 run.clear();
@@ -213,10 +219,13 @@ fn shape(font: &FontInstance, text: &str) -> f32 {
     units as f32 / font.units_per_em() as f32
 }
 
+/// What a face is chosen by: the families asked for, the weight, and whether it is italic.
+type FaceKey = (Rc<Vec<String>>, u16, bool);
+
 /// Per-render cache of resolved faces.
 pub struct Faces<'a> {
     library: &'a FontLibrary,
-    cache: RefCell<HashMap<(Rc<Vec<String>>, u16, bool), Rc<Face>>>,
+    cache: RefCell<HashMap<FaceKey, Rc<Face>>>,
 }
 
 impl<'a> Faces<'a> {

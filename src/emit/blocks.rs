@@ -199,9 +199,8 @@ impl Emitter<'_> {
                 let used = std::mem::replace(&mut self.marker, marker);
                 let narrow = self.solid(node, narrow_width, room);
                 self.marker = used;
-                let narrow = narrow.map_or(String::new(), |n| {
-                    self.at(start - left + narrow_offset, narrow_width, &n)
-                });
+                let narrow = narrow
+                    .map_or(String::new(), |n| self.at(start - left + narrow_offset, narrow_width, &n));
                 let band = stack.band.as_mut().expect("checked above");
                 band.items.push((gap.value(), narrow, wide_code));
             }
@@ -239,7 +238,15 @@ impl Emitter<'_> {
 
     /// The blur goes from the full colour to nothing over twice its size, half of it
     /// under the box. Typst has no blur, so it is done in steps.
-    pub(super) fn shaded(&self, code: String, x: &str, width: f32, s: Shadow, radius: f32, opacity: f32) -> String {
+    pub(super) fn shaded(
+        &self,
+        code: String,
+        x: &str,
+        width: f32,
+        s: Shadow,
+        radius: f32,
+        opacity: f32,
+    ) -> String {
         let steps = (s.blur.ceil() as usize).clamp(1, 8);
         let sizes = (0..steps).fold(String::new(), |mut out, k| {
             let out_by = s.blur * (1.0 - (2 * k + 1) as f32 / steps as f32);
@@ -294,9 +301,8 @@ impl Emitter<'_> {
             edges(&s, avail)
         };
         let inner = (width - edges[1] - edges[3]).max(0.0);
-        let inner_height = fixed_height.map(|h| {
-            if s.border_box { (h - edges[0] - edges[2]).max(0.0) } else { h }
-        });
+        let inner_height =
+            fixed_height.map(|h| if s.border_box { (h - edges[0] - edges[2]).max(0.0) } else { h });
         // Typst repeats an inset on each page a block goes on to. Padding is there once.
         let split = fixed_height.is_none() && !matches!(node.kind, Kind::Table(_) | Kind::Image(_));
         let pad = |i: usize| s.padding[i].resolve(avail);
@@ -452,7 +458,11 @@ impl Emitter<'_> {
         let body = self.at(0.0, width, &solid);
         let code = match (side(0), side(2)) {
             (Some(top), _) => {
-                format!("place(top + left, dx: {}, dy: {}, {body})", self.pt(dx), self.pt(edge[0] + top + margin(0)))
+                format!(
+                    "place(top + left, dx: {}, dy: {}, {body})",
+                    self.pt(dx),
+                    self.pt(edge[0] + top + margin(0))
+                )
             }
             (None, Some(bottom)) => match height {
                 Some(height) => {

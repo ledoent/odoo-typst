@@ -47,10 +47,8 @@ impl Emitter<'_> {
             }
         }
         let mut remaining = width - used(&slots);
-        let autos: usize = kids
-            .iter()
-            .map(|k| [1, 3].iter().filter(|&&i| k.style.margin[i].is_none()).count())
-            .sum();
+        let autos: usize =
+            kids.iter().map(|k| [1, 3].iter().filter(|&&i| k.style.margin[i].is_none()).count()).sum();
         if kids.len() > 1 && autos > 0 && remaining > 0.0 {
             let share = (remaining / autos as f32).trunc();
             for (slot, kid) in slots.iter_mut().zip(kids) {
@@ -146,7 +144,13 @@ impl Emitter<'_> {
 
     /// A child of a flex box. Its own margins count, but those of its content that
     /// reach outside it are lost: that is what the old engine does.
-    pub(super) fn flex_child(&mut self, node: &BoxNode, x: f32, width: f32, avail: f32) -> Option<String> {
+    pub(super) fn flex_child(
+        &mut self,
+        node: &BoxNode,
+        x: f32,
+        width: f32,
+        avail: f32,
+    ) -> Option<String> {
         self.boxed(node, x, width, avail, false)
     }
 }

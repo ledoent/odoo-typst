@@ -31,8 +31,7 @@ async fn health_says_ok() {
 async fn a_print_says_how_many_pages_each_document_takes() {
     let two = r#"<p>1</p><p style="page-break-before: always">2</p>"#;
     let (status, headers, body) =
-        render(json!({ "documents": [{ "body": two }, { "body": "<p>x</p>", "header": null }] }))
-            .await;
+        render(json!({ "documents": [{ "body": two }, { "body": "<p>x</p>", "header": null }] })).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["content-type"], "application/pdf");
     assert_eq!(headers["x-document-pages"], "2,1");

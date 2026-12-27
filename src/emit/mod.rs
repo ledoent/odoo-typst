@@ -67,7 +67,20 @@ pub struct Emitter<'a> {
 impl<'a> Emitter<'a> {
     pub fn new(faces: &'a Faces<'a>, scale: f32, page_digits: usize) -> Self {
         let (styles, fixed) = Default::default();
-        Self { faces, scale, styles, fixed, document: 0, page_digits, page_height: 0.0, container: Container::default(), parent_height: None, marker: None, slack: 0.0, natural: false }
+        Self {
+            faces,
+            scale,
+            styles,
+            fixed,
+            document: 0,
+            page_digits,
+            page_height: 0.0,
+            container: Container::default(),
+            parent_height: None,
+            marker: None,
+            slack: 0.0,
+            natural: false,
+        }
     }
 
     /// Code for a whole document laid out for pages of `width` by `height` pixels. If something in it

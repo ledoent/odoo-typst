@@ -70,10 +70,11 @@ impl Emitter<'_> {
             // taken as it is, without the padding.
             let mut specs: Vec<Spec> = grid.cols.iter().map(|c| c.spec).collect();
             for (p, cell) in grid.cells.iter().filter(|c| c.0.row == 0) {
-                for col in p.col..p.col + p.colspan {
-                    let part = grid.joined[col] as f32 / cell.colspan as f32;
-                    if specs[col] == Spec::Auto {
-                        specs[col] = match cell.node.style.width {
+                let columns = specs.iter_mut().zip(&grid.joined).skip(p.col).take(p.colspan);
+                for (spec, joined) in columns {
+                    let part = *joined as f32 / cell.colspan as f32;
+                    if *spec == Spec::Auto {
+                        *spec = match cell.node.style.width {
                             Some(Len::Px(w)) if w > 0.0 => Spec::Fixed((w * part).trunc()),
                             Some(Len::Pct(p)) if p > 0.0 => Spec::Percent(p * part),
                             _ => Spec::Auto,
@@ -114,13 +115,12 @@ impl Emitter<'_> {
                 col.max = col.max.max(max);
                 col.spec = col.spec.merge(own);
             } else {
-                spans.push((cell.colspan, p.col, p.row, Span {
-                    col: p.col,
-                    count: p.colspan,
-                    min,
-                    max,
-                    spec: own,
-                }));
+                spans.push((
+                    cell.colspan,
+                    p.col,
+                    p.row,
+                    Span { col: p.col, count: p.colspan, min, max, spec: own },
+                ));
             }
         }
         for col in &mut cols {
@@ -146,7 +146,13 @@ impl Emitter<'_> {
         grid
     }
 
-    pub(super) fn table(&mut self, node: &BoxNode, table: &Table, width: f32, height: Option<f32>) -> String {
+    pub(super) fn table(
+        &mut self,
+        node: &BoxNode,
+        table: &Table,
+        width: f32,
+        height: Option<f32>,
+    ) -> String {
         let s = node.style.clone();
         let mut out = String::new();
         for caption in &table.captions {
@@ -360,7 +366,11 @@ impl Grid<'_> {
             _ => p.col == 0,
         });
         let half = outer.map(|(_, b)| b[side].used()).fold(0.0, f32::max) / 2.0;
-        if matches!(side, 0 | 3) { half.floor() } else { half.ceil() }
+        if matches!(side, 0 | 3) {
+            half.floor()
+        } else {
+            half.ceil()
+        }
     }
 
     /// Padding and border of a cell. Neighbours share a collapsed border in whole

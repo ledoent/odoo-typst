@@ -14,9 +14,9 @@ pub struct RenderRequest {
     pub paperformat: PaperFormat,
 }
 
-#[derive(Debug, Deserialize)]
 /// Body, header and footer are separate pages, as in wkhtmltopdf: each has only the
 /// styles it links to or carries itself.
+#[derive(Debug, Deserialize)]
 pub struct Document {
     pub body: String,
     pub header: Option<String>,

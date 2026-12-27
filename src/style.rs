@@ -6,8 +6,8 @@
 
 use std::rc::Rc;
 
-use crate::css::{split_top_level, unquote, Decl};
 use crate::boxes::decode_data_uri;
+use crate::css::{split_top_level, unquote, Decl};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Len {
@@ -177,7 +177,11 @@ pub struct Border {
 
 impl Border {
     pub fn used(self) -> f32 {
-        if self.style == LineStyle::None { 0.0 } else { self.width }
+        if self.style == LineStyle::None {
+            0.0
+        } else {
+            self.width
+        }
     }
 }
 
@@ -416,8 +420,7 @@ impl Style {
 
     /// Whether the box floats or is positioned, so that others ignore it.
     pub fn out_of_flow(&self) -> bool {
-        self.float != Float::None
-            || matches!(self.position, Position::Absolute | Position::Fixed)
+        self.float != Float::None || matches!(self.position, Position::Absolute | Position::Fixed)
     }
 
     /// The size text is drawn and measured at. The old engine only draws whole pixel
@@ -667,9 +670,7 @@ impl Style {
 
             "page-break-before" => self.break_before = is_page_break(v),
             "page-break-after" => self.break_after = is_page_break(v),
-            "page-break-inside" => {
-                self.break_inside_avoid = v.starts_with("avoid")
-            }
+            "page-break-inside" => self.break_inside_avoid = v.starts_with("avoid"),
             "content" => {
                 self.content = content_text(v, |_| None).map(|_| v.to_string());
             }
@@ -963,8 +964,13 @@ fn shadow(v: &str, current: Color, len: impl Fn(&str) -> Option<Len>) -> Option<
         }
     }
     let size = |i: usize| sizes.get(i).copied().unwrap_or(0.0);
-    (sizes.len() >= 2 && color.visible())
-        .then(|| Shadow { x: size(0), y: size(1), blur: size(2).max(0.0), spread: size(3), color })
+    (sizes.len() >= 2 && color.visible()).then(|| Shadow {
+        x: size(0),
+        y: size(1),
+        blur: size(2).max(0.0),
+        spread: size(3),
+        color,
+    })
 }
 
 /// Parse a length or percentage, truncating lengths to whole pixels.
@@ -977,9 +983,8 @@ pub fn parse_len(v: &str, em: f32, root: f32) -> Option<Len> {
 
 fn raw_len(v: &str, em: f32, root: f32) -> Option<Len> {
     let v = v.trim().to_ascii_lowercase();
-    let is_number = |(i, c): &(usize, char)| {
-        c.is_ascii_digit() || *c == '.' || (*i == 0 && matches!(c, '-' | '+'))
-    };
+    let is_number =
+        |(i, c): &(usize, char)| c.is_ascii_digit() || *c == '.' || (*i == 0 && matches!(c, '-' | '+'));
     let split = v.char_indices().find(|p| !is_number(p)).map_or(v.len(), |(i, _)| i);
     let n: f32 = v[..split].parse().ok()?;
     let factor = match &v[split..] {

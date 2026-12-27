@@ -1,25 +1,35 @@
 name: test
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   service:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - id: rust
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             target
-          key: cargo-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
   module:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run the module's tests in the official Odoo image against the service
         run: |
           docker build -q -t odoo-typst .
@@ -28,7 +38,7 @@ jobs:
           # -L: some of the fonts are links to files elsewhere in the image
           docker run --rm -u 0 -v web:/web odoo:20.0 cp -rL /usr/lib/python3/dist-packages/odoo/addons/web/static/. /web/
           docker run -d --name typst --network net -v web:/web:ro odoo-typst
-          until docker exec db pg_isready -qh localhost -U odoo; do sleep 1; done
+          timeout 60 sh -c 'until docker exec db pg_isready -qh localhost -U odoo; do sleep 1; done'
           # Odoo's tests may only call localhost, so Odoo shares the service's network
           docker run --rm --network container:typst -e HOST=db -e USER=odoo -e PASSWORD=odoo \
             -e ODOO_TYPST_REQUIRED=1 \

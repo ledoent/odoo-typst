@@ -445,7 +445,10 @@ mod tests {
     #[test]
     fn preferred_width_with_percentages() {
         assert_eq!(preferred(&[col(10.0, 50.0, Spec::Auto), col(5.0, 20.0, Spec::Auto)]), (15.0, 70.0));
-        assert_eq!(preferred(&[col(10.0, 50.0, Spec::Percent(50.0)), col(5.0, 20.0, Spec::Auto)]).1, 100.0);
+        assert_eq!(
+            preferred(&[col(10.0, 50.0, Spec::Percent(50.0)), col(5.0, 20.0, Spec::Auto)]).1,
+            100.0
+        );
         assert!(preferred(&[col(10.0, 50.0, Spec::Percent(100.0)), col(5.0, 20.0, Spec::Auto)]).1 > 1e5);
     }
 

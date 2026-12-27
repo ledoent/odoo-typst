@@ -103,8 +103,7 @@ fn request(bodies: &[&str], css: &str) -> RenderRequest {
 
 fn run(req: &RenderRequest) -> Output {
     let renderer = Renderer::new(FontLibrary::from_files(&[]));
-    let Layout { document, warnings, .. } =
-        renderer.layout(req).unwrap_or_else(|e| panic!("{e:#}"));
+    let Layout { document, warnings, .. } = renderer.layout(req).unwrap_or_else(|e| panic!("{e:#}"));
     let mut out = Output { pages: document.pages().len(), warnings, ..Output::default() };
     for (n, page) in document.pages().iter().enumerate() {
         walk(&page.frame, Point::zero(), n + 1, &mut out);
@@ -124,9 +123,22 @@ fn close(a: f64, b: f64) -> bool {
 fn text_is_never_read_as_typst() {
     // Each of these broke or ran as code in the first version.
     for nasty in [
-        "\\#panic(\"x\")", "#panic()", "`code", "```", "*a* _b_", "$x$", "@ref <lab>", "// gone",
-        "/* gone */", "\"quoted\" \\ \\n", "= not a heading", "- not a list", "{ } [ ] ( )", "~ -- ---",
-        "'it''s'", "https://example.com/#a",
+        "\\#panic(\"x\")",
+        "#panic()",
+        "`code",
+        "```",
+        "*a* _b_",
+        "$x$",
+        "@ref <lab>",
+        "// gone",
+        "/* gone */",
+        "\"quoted\" \\ \\n",
+        "= not a heading",
+        "- not a list",
+        "{ } [ ] ( )",
+        "~ -- ---",
+        "'it''s'",
+        "https://example.com/#a",
     ] {
         let html = format!("<p>{}</p>", nasty.replace('<', "&lt;"));
         let out = render(&html, "");
@@ -172,7 +184,10 @@ fn a_colspan_in_the_first_row() {
 
 #[test]
 fn alignment_and_padding() {
-    let out = render("<div class='box'><p>Right</p></div>", ".box{padding:10px 30px}p{margin:0;text-align:right}");
+    let out = render(
+        "<div class='box'><p>Right</p></div>",
+        ".box{padding:10px 30px}p{margin:0;text-align:right}",
+    );
     assert!(close(out.find("Right").right, 370.0));
     let out = render("<p style='text-align:center'>Mid</p>", "");
     let t = out.find("Mid");
@@ -212,7 +227,8 @@ fn an_auto_margin_pushes_a_column_right() {
 #[test]
 fn a_float_with_text_beside_and_below() {
     let css = "p{margin:0}.f{float:right;width:100px;height:50px;background:#eee}";
-    let html = "<div class='f'>Total</div><p>one</p><p>two</p><p>three</p><p style='text-align:right'>four</p>";
+    let html =
+        "<div class='f'>Total</div><p>one</p><p>two</p><p>three</p><p style='text-align:right'>four</p>";
     let out = render(html, css);
     let total = out.find("Total");
     assert!(close(total.x, 300.0));
@@ -319,17 +335,19 @@ fn page_numbers_restart_for_each_record() {
     let mut req = request(&[tall, "<p>short</p>"], "");
     for (n, doc) in req.documents.iter_mut().enumerate() {
         doc.header = Some(format!("<div>Head {n}</div>"));
-        doc.footer = Some("<div>Page <span class='page'></span> of <span class='topage'></span></div>".into());
+        doc.footer =
+            Some("<div>Page <span class='page'></span> of <span class='topage'></span></div>".into());
     }
     req.paperformat.margin_top = 10.0;
     req.paperformat.header_spacing = 10.0;
     req.paperformat.margin_bottom = 10.0;
     let out = run(&req);
     assert_eq!(out.pages, 3);
-    let page = |n| -> String {
-        out.texts.iter().filter(|t| t.page == n).map(|t| t.text.as_str()).collect()
-    };
-    for (n, head, foot) in [(1, "Head 0", "Page 1 of 2"), (2, "Head 0", "Page 2 of 2"), (3, "Head 1", "Page 1 of 1")] {
+    let page =
+        |n| -> String { out.texts.iter().filter(|t| t.page == n).map(|t| t.text.as_str()).collect() };
+    for (n, head, foot) in
+        [(1, "Head 0", "Page 1 of 2"), (2, "Head 0", "Page 2 of 2"), (3, "Head 1", "Page 1 of 1")]
+    {
         assert!(page(n).contains(head) && page(n).contains(foot), "page {n}: {}", page(n));
     }
     let renderer = Renderer::new(FontLibrary::from_files(&[]));
@@ -374,7 +392,8 @@ fn an_unused_page_break_adds_no_page() {
 fn a_full_width_inline_block_keeps_the_line_height_of_its_line() {
     // Odoo's description cells: a 16px-high box on a 20px line.
     let css = "table{border-collapse:collapse;width:100%}td{padding:0;vertical-align:top}.d{display:inline-block;width:100%;line-height:16px}";
-    let html = "<table><tr><td><span class='d'>Desc</span></td><td>Qty</td></tr><tr><td>next</td></tr></table>";
+    let html =
+        "<table><tr><td><span class='d'>Desc</span></td><td>Qty</td></tr><tr><td>next</td></tr></table>";
     let out = render(html, css);
     assert!(close(out.find("Desc").y, out.find("Qty").y), "{:?}", out.texts);
     assert!(close(out.find("next").y - out.find("Desc").y, 20.0));
@@ -383,7 +402,10 @@ fn a_full_width_inline_block_keeps_the_line_height_of_its_line() {
 #[test]
 fn absolute_boxes_and_hidden_text() {
     let css = ".rel{position:relative;height:100px}.abs{position:absolute;top:30px;right:10px;width:50px}.o{opacity:0}.h0{height:0}";
-    let out = render("<div class='rel'>in<div class='abs'>abs</div></div><h3 class='o h0'>title</h3><p>after</p>", css);
+    let out = render(
+        "<div class='rel'>in<div class='abs'>abs</div></div><h3 class='o h0'>title</h3><p>after</p>",
+        css,
+    );
     assert!(close(out.find("abs").x, 340.0));
     assert!(close(out.find("abs").y - out.find("in").y, 30.0), "{:?}", out.texts);
     assert!(!out.all().contains("title"));
@@ -391,7 +413,10 @@ fn absolute_boxes_and_hidden_text() {
 
 #[test]
 fn lists_have_markers() {
-    let out = render("<ol><li>first</li><li>second</li></ol><ul style='list-style:none'><li>bare</li></ul>", "");
+    let out = render(
+        "<ol><li>first</li><li>second</li></ol><ul style='list-style:none'><li>bare</li></ul>",
+        "",
+    );
     assert!(out.all().contains("1.") && out.all().contains("2."));
     assert!(out.find("1.").x < out.find("first").x);
     assert!(close(out.find("1.").y, out.find("first").y));
@@ -409,7 +434,9 @@ fn bad_requests_are_errors() {
 
 #[test]
 fn empty_and_broken_html_still_gives_a_page() {
-    for html in ["", "<div>", "<table></table>", "<table><tr></tr></table>", "<td>loose</td>", "<p></p></div>"] {
+    for html in
+        ["", "<div>", "<table></table>", "<table><tr></tr></table>", "<td>loose</td>", "<p></p></div>"]
+    {
         assert_eq!(render(html, "").pages, 1, "{html}");
     }
 }
@@ -419,7 +446,8 @@ fn empty_and_broken_html_still_gives_a_page() {
 
 #[test]
 fn margins_of_content_in_a_flex_child_are_lost() {
-    let css = ".row{display:-webkit-box;margin:10px 0}.row>*{-webkit-box-flex:1}p,h2{margin:0;font-size:16px}";
+    let css =
+        ".row{display:-webkit-box;margin:10px 0}.row>*{-webkit-box-flex:1}p,h2{margin:0;font-size:16px}";
     let y = |html: &str, text: &str| {
         let out = render(html, css);
         out.find(text).y - out.find("A").y
@@ -460,7 +488,8 @@ fn a_fixed_height_does_not_grow_with_its_content() {
 
 #[test]
 fn max_width_does_not_apply_to_tables() {
-    let html = "<table style='width:100%;max-width:200px'><tr><td>a</td><td align='right'>b</td></tr></table>";
+    let html =
+        "<table style='width:100%;max-width:200px'><tr><td>a</td><td align='right'>b</td></tr></table>";
     let out = render(html, "table{border-collapse:collapse}td{padding:0}");
     assert!(close(out.find("b").right, 400.0));
 }
@@ -488,12 +517,14 @@ fn a_flex_child_with_a_margin_has_its_percentage_of_the_row() {
 #[test]
 fn a_div_shown_as_a_table_keeps_its_content() {
     // The total of a sale order: `div#total {display: table}` with a plain <div> in it.
-    let css = "#total{display:table;width:100%}table{border-collapse:collapse;margin-left:auto}td{padding:0}";
+    let css =
+        "#total{display:table;width:100%}table{border-collapse:collapse;margin-left:auto}td{padding:0}";
     let html = "<div id='total'><div><table><tr><td>Total</td></tr></table></div></div><p>next</p>";
     let out = render(html, css);
     assert!(close(out.find("Total").right, 400.0), "{:?}", out.texts);
     assert!(out.find("next").y > out.find("Total").y);
-    let html = "<div style='display:table-row'><div style='display:table-cell'>a</div><span>b</span></div>";
+    let html =
+        "<div style='display:table-row'><div style='display:table-cell'>a</div><span>b</span></div>";
     let out = render(&format!("<div style='display:table'>{html}</div>"), "");
     assert!(close(out.find("a").y, out.find("b").y));
 }
@@ -515,7 +546,9 @@ fn a_box_as_wide_as_its_text_does_not_wrap_it() {
     // Widths are whole pixels and text is not, so there may be a fraction too little.
     for word in ["hello@example.com", "https://example.com", "WAVE To", "12/24/2026", "fi ffi"] {
         for size in 10..20 {
-            let html = format!("<div><span style='display:inline-block;font-size:{size}px'>{word}</span> x</div>");
+            let html = format!(
+                "<div><span style='display:inline-block;font-size:{size}px'>{word}</span> x</div>"
+            );
             let out = render(&html, "div{word-wrap:break-word}");
             assert!(out.texts.iter().all(|t| close(t.y, out.texts[0].y)), "{size}px {:?}", out.texts);
         }
@@ -574,7 +607,8 @@ fn a_missing_picture_is_an_empty_frame() {
 #[test]
 fn a_fixed_table_does_not_look_at_its_content() {
     let row = "<tr><td>a</td><td>Unbreakablelongword</td><td>c</td></tr>";
-    let html = format!("<table><tr><td style='width:200px'>x</td><td>y</td><td>z</td></tr>{row}</table>");
+    let html =
+        format!("<table><tr><td style='width:200px'>x</td><td>y</td><td>z</td></tr>{row}</table>");
     let css = "table{table-layout:fixed;width:400px;border-collapse:collapse}td{padding:0}";
     let out = render(&html, css);
     assert!(close(out.find("y").x, 200.0) && close(out.find("z").x, 300.0), "{:?}", out.texts);
@@ -616,7 +650,10 @@ fn a_percentage_of_a_known_height() {
 #[test]
 fn a_box_in_a_line_goes_by_its_text() {
     let line = |css: &str| {
-        render(&format!("<div>a <span style='display:inline-block;{css}'>box</span></div><div>after</div>"), "")
+        render(
+            &format!("<div>a <span style='display:inline-block;{css}'>box</span></div><div>after</div>"),
+            "",
+        )
     };
     let gap = |out: &Output, from: &str| out.find("after").y - out.find(from).y;
     // As high as it is told to be, with its text on the line it is in.
@@ -633,7 +670,9 @@ fn a_box_in_a_line_goes_by_its_text() {
 fn a_box_wider_than_its_line_does_not_start_a_new_one() {
     let html = "<div>a</div><div><span class='wide'>box</span></div><div>after</div>";
     for align in ["top", "baseline"] {
-        let css = format!(".wide{{display:inline-block;margin-left:250px;width:300px;vertical-align:{align}}}");
+        let css = format!(
+            ".wide{{display:inline-block;margin-left:250px;width:300px;vertical-align:{align}}}"
+        );
         let out = render(html, &css);
         assert!(close(out.find("after").y - out.find("a").y, 40.0), "{align} {:?}", out.texts);
         assert!(close(out.find("box").x, 250.0));
@@ -673,10 +712,16 @@ fn padding_is_not_repeated_on_the_next_page() {
 fn positions_count_from_the_inside_of_the_border() {
     let html = "<div class='in'>text<b style='top:0;left:200px'>one</b><b style='bottom:0;right:0'>two</b></div>";
     for height in ["", "height:100px"] {
-        let css = format!(".in{{position:relative;padding:10px 20px;border:4px solid;{height}}}b{{position:absolute}}");
+        let css = format!(
+            ".in{{position:relative;padding:10px 20px;border:4px solid;{height}}}b{{position:absolute}}"
+        );
         let out = render(html, &css);
         let (text, one, two) = (out.find("text"), out.find("one"), out.find("two"));
-        assert!(close(text.x, 24.0) && close(one.x, 204.0) && close(two.right, 396.0), "{:?}", out.texts);
+        assert!(
+            close(text.x, 24.0) && close(one.x, 204.0) && close(two.right, 396.0),
+            "{:?}",
+            out.texts
+        );
         assert!(close(text.y - one.y, 10.0), "{:?}", out.texts);
         let bottom = if height.is_empty() { 10.0 } else { 62.0 };
         assert!(close(two.y - text.y, bottom), "{:?}", out.texts);
@@ -796,7 +841,8 @@ fn right_to_left_words_stay_in_order() {
 
 #[test]
 fn a_box_with_a_minimum_height_is_as_wide_as_any() {
-    let css = "p{margin:0}.m{min-height:100px}.r{text-align:right}td{height:90px;padding:0}table{width:100%}";
+    let css =
+        "p{margin:0}.m{min-height:100px}.r{text-align:right}td{height:90px;padding:0}table{width:100%}";
     let out = render("<div class='m'><p class='r'>one</p></div><p>two</p>", css);
     assert!(close(out.find("one").right, 400.0));
     assert!(close(out.find("two").y - out.find("one").y, 100.0));

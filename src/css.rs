@@ -158,8 +158,7 @@ impl Stylesheet {
     }
 
     fn add_font_face(&mut self, body: &str) {
-        let mut face =
-            FontFace { family: String::new(), weight: 400, italic: false, files: Vec::new() };
+        let mut face = FontFace { family: String::new(), weight: 400, italic: false, files: Vec::new() };
         for d in parse_declarations(body) {
             match d.prop.as_str() {
                 "font-family" => face.family = unquote(&d.value),
@@ -190,9 +189,24 @@ impl Stylesheet {
 
 /// Selector syntax the old engine rejects, and with it the whole rule.
 const TOO_NEW: &[&str] = &[
-    ":is(", ":where(", ":has(", ":focus-visible", ":focus-within", ":placeholder-shown",
-    "::placeholder", "::marker", "::file-selector-button", ":-moz-", "::-moz-", ":-ms-", "::-ms-",
+    ":is(",
+    ":where(",
+    ":has(",
+    ":focus-visible",
+    ":focus-within",
+    ":placeholder-shown",
+    "::placeholder",
+    "::marker",
+    "::file-selector-button",
+    ":-moz-",
+    "::-moz-",
+    ":-ms-",
+    "::-ms-",
 ];
+
+/// Origin, specificity, sheet and order. The built-in sheet comes first and loses to the
+/// author sheets whatever its specificity; those compete with each other on specificity.
+type Priority = (u8, u32, usize, u32);
 
 /// The stylesheets of one document.
 pub struct Cascade {
@@ -216,10 +230,7 @@ impl Cascade {
         inline: &str,
     ) -> Vec<Decl> {
         let value = el.value();
-        // (important, sheet, specificity, order) sorts by cascade priority. The
-        // built-in sheet comes first and loses to the author sheets whatever its
-        // specificity; author sheets compete with each other on specificity.
-        let mut hits: Vec<((u8, u32, usize, u32), &Rule)> = Vec::new();
+        let mut hits: Vec<(Priority, &Rule)> = Vec::new();
         for (n, sheet) in self.sheets.iter().enumerate() {
             let mut candidates: Vec<u32> = sheet.universal.clone();
             let mut add = |found: Option<&Vec<u32>>| candidates.extend(found.into_iter().flatten());
@@ -442,10 +453,7 @@ mod tests {
     fn specificity_then_order_then_importance() {
         let html = "<p id='a' class='b' style='color: teal'>x</p>";
         assert_eq!(winner("p{color:red}.b{color:blue}", html, "p", "color").unwrap(), "teal");
-        assert_eq!(
-            winner(".b{color:blue!important}#a{color:red}", html, "p", "color").unwrap(),
-            "blue"
-        );
+        assert_eq!(winner(".b{color:blue!important}#a{color:red}", html, "p", "color").unwrap(), "blue");
         let html = "<p id='a' class='b'>x</p>";
         assert_eq!(winner("#a{color:red}.b{color:blue}", html, "p", "color").unwrap(), "red");
         assert_eq!(winner(".b{color:red}.b{color:blue}", html, "p", "color").unwrap(), "blue");
@@ -460,7 +468,8 @@ mod tests {
 
     #[test]
     fn selectors_odoo_uses() {
-        let html = "<div class='o_table_standard'><table class='t'><tr><td>1</td><td>2</td></tr></table></div>";
+        let html =
+            "<div class='o_table_standard'><table class='t'><tr><td>1</td><td>2</td></tr></table></div>";
         let css = ".o_table_standard table:not(.o_ignore_layout_styling) td:first-child{color:red}";
         assert_eq!(winner(css, html, "td", "color").unwrap(), "red");
         assert_eq!(winner(css, html, "td:last-child", "color"), None);

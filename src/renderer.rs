@@ -91,9 +91,8 @@ impl Renderer {
             let mut warnings = Warnings::default();
             let source = self.source(req, digits, &mut assets, &mut warnings)?;
             let world = ReportWorld::new(self, source, assets);
-            let document = typst::compile::<PagedDocument>(&world)
-                .output
-                .map_err(|e| describe("layout", &e))?;
+            let document =
+                typst::compile::<PagedDocument>(&world).output.map_err(|e| describe("layout", &e))?;
             let pages = page_counts(&document, req.documents.len())?;
             let needed = pages.iter().max().map_or(1, |n| n.to_string().len());
             if needed <= digits {
@@ -197,8 +196,8 @@ fn page_counts(document: &PagedDocument, documents: usize) -> Result<Vec<usize>>
     let introspector = document.introspector();
     let mut starts = Vec::with_capacity(documents + 1);
     for index in 0..documents {
-        let label = Label::construct(format!("d{index}-start").as_str().into())
-            .map_err(|e| anyhow!("{e}"))?;
+        let label =
+            Label::construct(format!("d{index}-start").as_str().into()).map_err(|e| anyhow!("{e}"))?;
         let mark = introspector.query_label(label).map_err(|e| anyhow!("{e}"))?;
         let location = mark.location().ok_or_else(|| anyhow!("document {index} has no position"))?;
         starts.push(introspector.page(location).map_or(1, |p| p.get()));
@@ -253,7 +252,11 @@ impl World for ReportWorld<'_> {
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
-        if id == self.source.id() { Ok(self.source.clone()) } else { Err(Self::missing(id)) }
+        if id == self.source.id() {
+            Ok(self.source.clone())
+        } else {
+            Err(Self::missing(id))
+        }
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {

@@ -200,7 +200,11 @@ impl Emitter<'_> {
         let extra = edges[1] + edges[3];
         let border_box = |len: Len| {
             let px = len.resolve(avail);
-            if s.border_box { px.max(extra) } else { px + extra }
+            if s.border_box {
+                px.max(extra)
+            } else {
+                px + extra
+            }
         };
         let mut width = s.width.map_or(auto, border_box);
         if matches!(node.kind, Kind::Table(_)) {
@@ -247,14 +251,21 @@ impl Emitter<'_> {
             }
             Kind::Flow(kids) => {
                 let margins = |k: &BoxNode| {
-                    [0, 2].map(|i| k.style.margin[i].and_then(Len::fixed).unwrap_or(0.0)).iter().sum::<f32>()
+                    [0, 2]
+                        .map(|i| k.style.margin[i].and_then(Len::fixed).unwrap_or(0.0))
+                        .iter()
+                        .sum::<f32>()
                 };
                 kids.iter().map(|k| self.rough_height(k, inner) + margins(k)).sum()
             }
             Kind::Flex(kids) => {
                 let share = if s.box_vertical { inner } else { inner / kids.len().max(1) as f32 };
                 let heights = kids.iter().map(|k| self.rough_height(k, share));
-                if s.box_vertical { heights.sum() } else { heights.fold(0.0, f32::max) }
+                if s.box_vertical {
+                    heights.sum()
+                } else {
+                    heights.fold(0.0, f32::max)
+                }
             }
             Kind::Table(table) => table
                 .rows
