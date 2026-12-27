@@ -126,8 +126,20 @@ On an Apple M3 Max, in a 12-CPU arm64 virtual machine, December 2026:
 - Pages and words are compared with wkhtmltopdf's own, at its default delay of a second, for
   the 43 of 49 reports that have text.
 - Memory is Odoo's and the engine's together.
-- Paper Muncher has no arm64 build, so it is not in this table.
+- Paper Muncher has no arm64 build, so it is only in the next table.
 - Six more reports need a form filled in first, and print with none of the engines.
+
+On GitHub's amd64 runner, 4 CPUs (Intel Xeon Platinum 8573C):
+
+| | One document | 20 invoices | 50 invoices | Memory, peak | Same page count | Words within 5 pt |
+|---|---:|---:|---:|---:|---:|---:|
+| wkhtmltopdf | 2.19 s | 3.8 s, 555 KB | 7.0 s, 1388 KB | 618 MB | 43 of 43 | 100% |
+| wkhtmltopdf, 200 ms delay | 0.59 s | 2.2 s, 555 KB | 5.4 s, 1388 KB | 615 MB | 43 of 43 | 99.5% |
+| odoo-typst | 0.10 s | 0.8 s, 705 KB | 1.9 s, 1763 KB | 624 MB | 43 of 43 | 97.8% |
+| PDFKiln 1.7.0 | 1.02 s | 6.5 s, 953 KB | 17.9 s, 2383 KB | 1289 MB | 41 of 43 | 79.7% |
+| Paper Muncher 0.11.0 | 0.67 s | 6.0 s, 770 KB | 15.9 s, 2046 KB | 14886 MB | 33 of 43 | 15.2% |
+
+Paper Muncher is an alpha version. It stopped with an error on six of the 49 reports.
 
 The same reports in Arabic and in Chinese have as many pages as wkhtmltopdf's, all 49 of them.
 
