@@ -102,13 +102,19 @@ class TestTypstRequest(Common, TransactionCase):
         super().setUp()
         module._fetch_bundle.cache_clear()
         self.addCleanup(module._fetch_bundle.cache_clear)
-        self.fetched = []
+        self.fetched, self.environs = [], []
 
     def _fetch(self, target, environ=None):
         self.fetched.append(target)
-        if target.startswith("/web/assets/"):
+        self.environs.append(environ)
+        if target.startswith("/web/assets/") or target.endswith(".css"):
             return 200, "text/css", b".x{color:red}"
         return 200, "image/png", b"PNG"
+
+    def _inline(self, page):
+        with patch.object(module, "fetch", side_effect=self._fetch):
+            environ = {"HTTP_COOKIE": "session_id=mine"}
+            return self.Report._typst_inline(page, {}, {}, environ)
 
     def test_each_record_has_its_own_header(self):
         documents = self._payload(self.partners)["documents"]
@@ -151,6 +157,47 @@ class TestTypstRequest(Common, TransactionCase):
                 {},
             )
         self.assertNotIn("169.254", page)
+
+    def test_images_at_the_public_address(self):
+        """`report.url` can be internal while a page holds the public address."""
+        parameters = self.env["ir.config_parameter"].sudo()
+        parameters.set_str("web.base.url", "https://odoo.test")
+        parameters.set_str("report.url", "http://127.0.0.1:8069")
+        for src in ("/a.png", "http://127.0.0.1:8069/a.png", "https://odoo.test/a.png"):
+            self.assertIn("data:image/png", self._inline(f'<img src="{src}"/>'))
+        self.assertEqual(self.fetched, ["/a.png"] * 3)
+
+    def test_the_host_is_named(self):
+        """A `dbfilter` with %h or %d finds the database by the host."""
+        self.env["ir.config_parameter"].sudo().set_str("report.url", "http://odoo.test")
+        self._payload(self.partners[:1])
+        self.assertTrue(self.fetched)
+        self.assertEqual({e.get("HTTP_HOST") for e in self.environs}, {"odoo.test"})
+
+    def test_only_bundles_are_kept(self):
+        bundle = "/web/assets/d0dd3d9/web.report_assets_common.min.css"
+        for url, fetched in (
+            (bundle, 1),
+            (bundle.replace("d0dd3d9", "1/d0dd3d9"), 1),
+            (bundle.replace("d0dd3d9", "debug"), 2),
+            ("/web/content/7/mine.css", 2),
+        ):
+            with self.subTest(url=url):
+                for _again in range(2):
+                    self._inline(f'<link rel="stylesheet" href="{url}"/>')
+                self.assertEqual(self.fetched.count(url), fetched)
+        # What is not a bundle can be private, so it is fetched as the user.
+        self.assertIn("HTTP_COOKIE", self.environs[-1])
+
+    def test_a_report_without_articles(self):
+        """Core prints it as one body that belongs to no record."""
+        view = self.env["ir.ui.view"].search(
+            [("key", "=", "base_report_typst.test_report")]
+        )
+        view.arch = view.arch.replace('class="article"', 'class="page"')
+        [document] = self._payload(self.partners, pages="1")["documents"]
+        for partner in self.partners:
+            self.assertIn(partner.name, document["body"])
 
     def test_paper_format(self):
         paper = self.report.paperformat_id

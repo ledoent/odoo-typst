@@ -6,6 +6,7 @@ import io
 import itertools
 import logging
 import os
+import re
 from contextlib import ExitStack
 from urllib.parse import urljoin, urlsplit
 
@@ -68,13 +69,22 @@ NO_PAPERFORMAT = {
 }
 
 
-@functools.lru_cache(maxsize=32)
-def _fetch_bundle(dbname, target):
-    """A stylesheet bundle. Its URL has a hash of its content, so it is safe to keep."""
-    status, _content_type, body = fetch(target, {"HTTP_X_ODOO_DATABASE": dbname})
+# /web/assets/<hash>/<name>, or /web/assets/<website>/<hash>/<name>
+HASHED_BUNDLE = re.compile(r"/web/assets/(\d+/)?[0-9a-f]{7,}/")
+
+
+def _fetch_stylesheet(target, environ):
+    status, _content_type, body = fetch(target, environ)
     if status != 200:
         raise LookupError(f"{target} answered {status}")
     return body.decode()
+
+
+@functools.lru_cache(maxsize=32)
+def _fetch_bundle(dbname, host, target):
+    """A stylesheet bundle. Its URL has a hash of its content, so it is safe to keep."""
+    environ = {"HTTP_HOST": host, "HTTP_X_ODOO_DATABASE": dbname}
+    return _fetch_stylesheet(target, environ)
 
 
 class IrActionsReport(models.Model):
@@ -258,16 +268,21 @@ class IrActionsReport(models.Model):
     @api.model
     def _typst_environ(self, stack):
         """Who asks for the images: this user, in a session for this print only."""
+        host = self._typst_host()
         if not (request and request.db):
-            return {"HTTP_X_ODOO_DATABASE": self.env.cr.dbname}
+            return {"HTTP_HOST": host, "HTTP_X_ODOO_DATABASE": self.env.cr.dbname}
         session = session_store().new()
         session.update({**request.session, "debug": "", "_trace_disable": True})
         if session.uid:
             update_session_token(session, self.env)
         session_store().save(session)
         stack.callback(session_store().delete, session)
-        url = urlsplit(self._get_report_url())
-        return {"HTTP_HOST": url.netloc, "HTTP_COOKIE": f"session_id={session.sid}"}
+        return {"HTTP_HOST": host, "HTTP_COOKIE": f"session_id={session.sid}"}
+
+    @api.model
+    def _typst_host(self):
+        """The host to ask for. A ``dbfilter`` can choose the database by it."""
+        return urlsplit(self._get_report_url()).netloc or "localhost"
 
     @api.model
     def _typst_inline(self, page, stylesheets, images, environ):
@@ -288,7 +303,12 @@ class IrActionsReport(models.Model):
             link.set("href", target)
             if target not in stylesheets:
                 try:
-                    stylesheets[target] = _fetch_bundle(self.env.cr.dbname, target)
+                    if HASHED_BUNDLE.match(target):
+                        stylesheets[target] = _fetch_bundle(
+                            self.env.cr.dbname, self._typst_host(), target
+                        )
+                    else:
+                        stylesheets[target] = _fetch_stylesheet(target, environ)
                 except LookupError as error:
                     # Without its styles a report is unreadable, so do not print it.
                     raise UserError(
@@ -307,9 +327,14 @@ class IrActionsReport(models.Model):
 
     @api.model
     def _typst_local_target(self, base, url):
-        """Path and query of ``url`` if it is on this server, else ``None``."""
-        parts, home = urlsplit(urljoin(base, url)), urlsplit(base)
-        if (parts.scheme, parts.netloc) != (home.scheme, home.netloc):
+        """Path and query of ``url`` if it is on this server, else ``None``.
+
+        ``base`` is ``report.url``, which can be an internal address. Pages can also
+        hold the public one.
+        """
+        public = self.env["ir.config_parameter"].sudo().get_str("web.base.url")
+        parts = urlsplit(urljoin(base, url))
+        if parts.netloc not in {urlsplit(base).netloc, urlsplit(public).netloc}:
             return None
         return parts.path + (f"?{parts.query}" if parts.query else "")
 
@@ -336,6 +361,8 @@ class IrActionsReport(models.Model):
         that wkhtmltopdf makes from the headings, in wkhtmltopdf's own format: named
         destinations that hold a page index.
         """
+        if not res_ids:  # the template has no "article", so no page belongs to a record
+            return content
         starts, first_page = [], 0
         for index, (res_id, count) in enumerate(zip(res_ids, pages, strict=True)):
             if not index or res_id is None or res_id != res_ids[index - 1]:
