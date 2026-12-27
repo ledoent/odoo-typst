@@ -35,8 +35,8 @@ DEFAULT_URL = "http://127.0.0.1:7777"
 HEALTH_TIMEOUT = 3
 RENDER_TIMEOUT = 300
 
-# Values a report template can set on its <html> tag, and what they replace. Lengths are in
-# millimetres unless they say otherwise, as they are for wkhtmltopdf.
+# Values a report template can set on its <html> tag, and what they replace. Lengths are
+# in millimetres unless they say otherwise, as they are for wkhtmltopdf.
 PAPERFORMAT_OVERRIDES = {
     "data-report-margin-top": "margin_top",
     "data-report-margin-bottom": "margin_bottom",
@@ -214,34 +214,44 @@ class IrActionsReport(models.Model):
                 "stylesheets": {k: v for k, v in stylesheets.items() if v is not None},
                 "paperformat": paperformat,
             }
-        failed = self.env._("The PDF could not be created.")
         try:
             response = requests.post(
                 f"{self._get_typst_url()}/render", json=payload, timeout=RENDER_TIMEOUT
             )
         except requests.ReadTimeout as error:
             _logger.error("The odoo-typst service takes too long: %s", error)
-            reason = self.env._(
-                "The Typst service did not finish in %s seconds.", RENDER_TIMEOUT
-            )
-            raise UserError(f"{failed} {reason}") from error
+            raise UserError(
+                self.env._(
+                    "The PDF could not be created. The Typst service did not finish in "
+                    "%s seconds.",
+                    RENDER_TIMEOUT,
+                )
+            ) from error
         except requests.RequestException as error:
             _logger.error("The odoo-typst service failed: %s", error)
-            reason = self.env._("The Typst service does not answer.")
-            raise UserError(f"{failed} {reason}") from error
+            raise UserError(
+                self.env._(
+                    "The PDF could not be created. The Typst service does not answer."
+                )
+            ) from error
         pages = response.headers.get("X-Document-Pages")
         if response.status_code == 200 and pages:
             return response.content, [int(n) for n in pages.split(",")]
         text = response.text[:1000]
         _logger.error("odoo-typst answered %s: %s", response.status_code, text)
         if response.status_code == 422:  # it says what is wrong with the report
-            reason = self.env._("The Typst service reports: %s", text)
-        else:
-            reason = self.env._(
-                "The Typst service gave an unexpected answer (%s).",
+            raise UserError(
+                self.env._(
+                    "The PDF could not be created. The Typst service reports: %s", text
+                )
+            )
+        raise UserError(
+            self.env._(
+                "The PDF could not be created. The Typst service gave an unexpected "
+                "answer (%s).",
                 response.status_code,
             )
-        raise UserError(f"{failed} {reason}")
+        )
 
     def _typst_split(self, page, box_id, count):
         """Give every record its own header or footer page.
