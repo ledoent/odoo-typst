@@ -586,7 +586,7 @@ impl Style {
                 self.line_height,
                 match parse_number(v) {
                     _ if v == "normal" => Some(LineHeight::Normal),
-                    Some(n) => Some(LineHeight::Number(n)).filter(|_| n >= 0.0),
+                    Some(n) => (n >= 0.0).then_some(LineHeight::Number(n)),
                     None => positive(v).map(|l| LineHeight::Px(l.resolve(em))),
                 }
             ),
@@ -1131,7 +1131,7 @@ fn shadow(v: &str, current: Color, len: impl Fn(&str) -> Option<Len>) -> Option<
     }
     let size = |i: usize| sizes.get(i).copied().unwrap_or(0.0);
     let shadow = Shadow { x: size(0), y: size(1), blur: size(2).max(0.0), spread: size(3), color };
-    (sizes.len() >= 2).then(|| Some(shadow).filter(|_| color.visible()))
+    (sizes.len() >= 2).then(|| color.visible().then_some(shadow))
 }
 
 /// Parse a length or percentage, truncating lengths to whole pixels.
