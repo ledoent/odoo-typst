@@ -21,12 +21,12 @@ struct Server {
     renderer: Renderer,
     /// One print keeps one core busy. More at once would not be faster, and each needs
     /// its own memory, so the others wait.
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 
 pub fn app(renderer: Renderer) -> Router {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let server = Server { renderer, slots: Semaphore::new(cores) };
+    let server = Server { renderer, slots: Arc::new(Semaphore::new(cores)) };
     Router::new()
         .route("/health", get(health))
         .route("/render", post(render))
@@ -39,11 +39,14 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn render(State(server): State<Arc<Server>>, Json(request): Json<RenderRequest>) -> Response {
-    let _slot = server.slots.acquire().await.expect("the semaphore is never closed");
+    let slot = server.slots.clone().acquire_owned().await.expect("the semaphore is never closed");
     let started = Instant::now();
     let documents = request.documents.len();
-    let renderer = server.clone();
-    let result = tokio::task::spawn_blocking(move || renderer.renderer.render(&request)).await;
+    let print = move || {
+        let _slot = slot; // held to the end, even if the one who asked has gone
+        server.renderer.render(&request)
+    };
+    let result = tokio::task::spawn_blocking(print).await;
     let rendered = match result {
         Ok(Ok(rendered)) => rendered,
         Ok(Err(error)) => {
