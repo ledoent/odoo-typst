@@ -34,4 +34,4 @@ jobs:
             -e ODOO_TYPST_REQUIRED=1 \
             -v "$PWD/addons:/mnt/extra-addons:ro" odoo:20.0 odoo -d test -i base_report_typst \
             --test-tags /base_report_typst --stop-after-init 2>&1 | tee test.log
-          grep -q ' 0 failed, 0 error(s) of ' test.log
+          grep -qE ' 0 failed, 0 error\(s\) of [1-9]' test.log
