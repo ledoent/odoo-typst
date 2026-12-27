@@ -8,7 +8,7 @@
 # arm64 build. The database and its files stay for the next run; to be rid of them:
 #
 #   docker rm -f typst-bench-db
-#   docker volume rm typst-bench-data typst-bench-web
+#   docker volume rm typst-bench-data typst-bench-fonts
 #   docker network rm typst-bench
 #
 # wkhtmltopdf waits a second on every print unless told otherwise; wkhtmltopdf-200 is told
@@ -61,7 +61,7 @@ if [ ! -s out/targets.json ]; then
         sed -n 's/^.*TARGETS //p' >out/targets.json
 fi
 # The fonts Odoo ships, for the Typst service. Some are links to files elsewhere in the image.
-docker run --rm -u 0 -v typst-bench-web:/web odoo:20.0 \
+docker run --rm -u 0 -v typst-bench-fonts:/web odoo:20.0 \
     cp -rL /usr/lib/python3/dist-packages/odoo/addons/web/static/. /web/
 
 anon() { # highest anonymous memory of a container so far, in MB, sampled inside it
@@ -86,7 +86,7 @@ for engine in "${ENGINES[@]}"; do
             image=wkhtmltopdf name=typst options=(-e ODOO_TYPST_URL=http://typst-bench-service:7777)
             docker build -q -t odoo-typst .. >/dev/null
             docker run -d --rm --name typst-bench-service --network typst-bench \
-                -v typst-bench-web:/web:ro odoo-typst >/dev/null
+                -v typst-bench-fonts:/web:ro odoo-typst >/dev/null
             watch_memory typst-bench-service
             ;;
         pdfkiln)
