@@ -4,18 +4,18 @@ use super::Emitter;
 use crate::boxes::BoxNode;
 use crate::style::{Items, Pack, Style};
 
+/// The place of a box in a flex row: its margins, and the width between them.
+pub(super) struct Slot {
+    pub(super) left: f32,
+    pub(super) width: f32,
+    pub(super) right: f32,
+    min: f32,
+    flex: f32,
+}
+
 impl Emitter<'_> {
-    pub(super) fn flex(&mut self, kids: &[BoxNode], s: &Style, width: f32) -> String {
-        if s.box_vertical {
-            return self.flex_column(kids, s, width);
-        }
-        struct Slot {
-            left: f32,
-            width: f32,
-            right: f32,
-            min: f32,
-            flex: f32,
-        }
+    /// How a row of `width` is shared out, and what is left over.
+    pub(super) fn slots(&self, kids: &[BoxNode], width: f32) -> (Vec<Slot>, f32) {
         let mut slots: Vec<Slot> = kids
             .iter()
             .map(|kid| {
@@ -80,10 +80,16 @@ impl Emitter<'_> {
             }
             remaining = width - used(&slots);
         }
+        (slots, remaining.max(0.0))
+    }
 
+    pub(super) fn flex(&mut self, kids: &[BoxNode], s: &Style, width: f32) -> String {
+        if s.box_vertical {
+            return self.flex_column(kids, s, width);
+        }
+        let (slots, spare) = self.slots(kids, width);
         let mut columns = Vec::new();
         let mut cells = String::new();
-        let spare = remaining.max(0.0);
         let (lead, between) = match s.box_pack {
             Pack::Center => (spare / 2.0, 0.0),
             Pack::Start | Pack::End if (s.box_pack == Pack::End) == s.rtl => (0.0, 0.0),
@@ -101,7 +107,9 @@ impl Emitter<'_> {
         };
         for (kid, slot) in kids.iter().zip(&slots) {
             columns.push(self.pt(slot.left + slot.width + slot.right));
-            match self.flex_child(kid, slot.left, slot.width, width) {
+            // Its own margins count, but those of its content that reach outside it are lost:
+            // that is what the old engine does.
+            match self.boxed(kid, slot.left, slot.width, width, false) {
                 Some(code) => cells.push_str(&code),
                 None => cells.push_str("none"),
             }
@@ -136,21 +144,9 @@ impl Emitter<'_> {
                     _ if s.rtl => spare,
                     _ => 0.0,
                 };
-            out.extend(self.flex_child(kid, x, w, width));
+            out.extend(self.boxed(kid, x, w, width, false));
             out.push('\n');
         }
         out
-    }
-
-    /// A child of a flex box. Its own margins count, but those of its content that
-    /// reach outside it are lost: that is what the old engine does.
-    pub(super) fn flex_child(
-        &mut self,
-        node: &BoxNode,
-        x: f32,
-        width: f32,
-        avail: f32,
-    ) -> Option<String> {
-        self.boxed(node, x, width, avail, false)
     }
 }

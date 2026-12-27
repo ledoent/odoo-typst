@@ -26,6 +26,20 @@ pub struct BoxNode {
     pub intrinsic: MemCell<Option<(f32, f32)>>,
 }
 
+impl BoxNode {
+    /// Whether anything in this box asks for a new page.
+    pub fn has_page_break(&self) -> bool {
+        let own =
+            |node: &BoxNode| node.style.break_before || node.style.break_after || node.has_page_break();
+        match &self.kind {
+            Kind::Flow(kids) | Kind::Flex(kids) => kids.iter().any(own),
+            Kind::Table(table) => table.rows.iter().flat_map(|r| &r.cells).any(|c| own(&c.node)),
+            Kind::Inline(items) => items.iter().any(|i| matches!(i, Item::Atomic(node) if own(node))),
+            Kind::Image(_) => false,
+        }
+    }
+}
+
 pub enum Kind {
     /// Block-level children only; loose text sits in an `Inline` child.
     Flow(Vec<BoxNode>),

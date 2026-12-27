@@ -15,7 +15,20 @@ impl Emitter<'_> {
         let plain = !items.iter().any(|item| matches!(item, Item::Atomic(_)));
         let slack = if plain { self.faces.face(s).below(s) } else { 0.0 };
         let around = std::mem::replace(&mut self.slack, slack);
-        let mut line = self.line(items, s, width);
+        // In a line with others a box cannot go on on the next page, so a long one gets a
+        // line of its own.
+        let mut line = String::new();
+        let mut rest = items;
+        while let Some(at) = rest.iter().position(|item| self.is_long(item, width)) {
+            if at > 0 {
+                line.push_str(&self.line(&rest[..at], s, width));
+            }
+            line.push_str(&self.line(&rest[at..=at], s, width));
+            rest = &rest[at + 1..];
+        }
+        if !rest.is_empty() {
+            line.push_str(&self.line(rest, s, width));
+        }
         self.slack = around;
         if slack > 0.0 {
             let slack = self.pt(slack);
@@ -27,16 +40,23 @@ impl Emitter<'_> {
         }
     }
 
+    /// Whether an item is a box that may be higher than a page.
+    fn is_long(&self, item: &Item, width: f32) -> bool {
+        matches!(item, Item::Atomic(node) if !matches!(node.kind, Kind::Image(_))
+            && self.rough_height(node, self.fit(node, width, width)) > self.page_height / 2.0)
+    }
+
     pub(super) fn line(&mut self, items: &[Item], s: &Style, width: f32) -> String {
         let strut = self.faces.face(s).line_edges(s);
-        if let [Item::Atomic(node)] = items {
+        if let [item @ Item::Atomic(node)] = items {
             // An inline-block filling its line, as Odoo's description cells do.
             // Emitted as a plain block so a long one can still break across pages.
-            let fills = self.fit(node, width, width) >= width - 1.0;
-            if fills && !matches!(node.kind, Kind::Image(_)) {
+            let own = self.fit(node, width, width);
+            let own = if own >= width - 1.0 { width } else { own };
+            if (own == width || self.is_long(item, width)) && !matches!(node.kind, Kind::Image(_)) {
                 let depth = self.depth(node).unwrap_or(0.0);
                 let below = (strut.1 - depth).max(0.0);
-                if let Some(code) = self.boxed(node, 0.0, width, width, true) {
+                if let Some(code) = self.boxed(node, 0.0, own, width, true) {
                     let (top, depth, below) = (self.pt(strut.0), self.pt(depth), self.pt(below));
                     return format!("alone({top}, {depth}, {below}, {code})\n");
                 }

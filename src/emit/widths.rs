@@ -1,7 +1,7 @@
 //! How wide boxes are, and about how high.
 
 use super::{edges, Emitter};
-use crate::boxes::{BoxNode, Cell, ImageBox, Item, Kind};
+use crate::boxes::{BoxNode, ImageBox, Item, Kind};
 use crate::breaks;
 use crate::style::{whole, Display, Float, Len, Position, Style};
 use crate::table::{preferred, Spec};
@@ -258,24 +258,19 @@ impl Emitter<'_> {
                 };
                 kids.iter().map(|k| self.rough_height(k, inner) + margins(k)).sum()
             }
+            Kind::Flex(kids) if s.box_vertical => kids.iter().map(|k| self.rough_height(k, inner)).sum(),
             Kind::Flex(kids) => {
-                let share = if s.box_vertical { inner } else { inner / kids.len().max(1) as f32 };
-                let heights = kids.iter().map(|k| self.rough_height(k, share));
-                if s.box_vertical {
-                    heights.sum()
-                } else {
-                    heights.fold(0.0, f32::max)
-                }
+                let slots = self.slots(kids, inner).0;
+                let heights =
+                    kids.iter().zip(&slots).map(|(kid, slot)| self.rough_height(kid, slot.width));
+                heights.fold(0.0, f32::max)
             }
-            Kind::Table(table) => table
-                .rows
-                .iter()
-                .map(|row| {
-                    let columns: usize = row.cells.iter().map(|c| c.colspan).sum();
-                    let share = |c: &Cell| inner * c.colspan as f32 / columns as f32;
-                    row.cells.iter().map(|c| self.rough_height(&c.node, share(c))).fold(0.0, f32::max)
-                })
-                .sum(),
+            Kind::Table(table) => {
+                let grid = self.grid(node, table);
+                let captions = table.captions.iter().map(|c| self.rough_height(c, inner));
+                let rows = self.rough_rows(table, &grid, &grid.widths(inner, s.rtl));
+                captions.chain(rows).sum()
+            }
             Kind::Image(image) => self.image_size(image, s, inner).1,
         };
         content.max(s.height.and_then(Len::fixed).unwrap_or(0.0)) + edges[0] + edges[2]

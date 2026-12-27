@@ -62,6 +62,8 @@ pub struct Emitter<'a> {
     slack: f32,
     /// Leave out the height that the next box is given.
     natural: bool,
+    /// How many blocks beside floats this is in.
+    beside: usize,
 }
 
 impl<'a> Emitter<'a> {
@@ -80,6 +82,7 @@ impl<'a> Emitter<'a> {
             marker: None,
             slack: 0.0,
             natural: false,
+            beside: 0,
         }
     }
 
@@ -109,7 +112,7 @@ impl<'a> Emitter<'a> {
         self.fixed.clear();
         // The old engine drops the margin above the first box of a page.
         let flowed = self.contents(std::slice::from_ref(root), width);
-        format!("{}{}", self.fixed.concat(), flowed.code)
+        format!("let room = {}\n{}{}", self.pt(height), self.fixed.concat(), flowed.code)
     }
 
     /// The text style definitions the documents so far refer to.

@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 use super::{edges, paint, Container, Emitter, HAIRLINE};
-use crate::boxes::{BoxNode, Cell, Kind, Table};
+use crate::boxes::{BoxNode, Cell, Kind, Row, Table};
 use crate::style::{Border, Len, LineStyle, Style, VAlign};
 use crate::table::{add_spans, distribute, distribute_fixed, place, Column, Placed, Span, Spec};
 
@@ -163,148 +163,188 @@ impl Emitter<'_> {
         if grid.cells.is_empty() {
             return out;
         }
-        let total = width - grid.spacing_total();
-        let turned = |list: &[f32]| list.iter().rev().copied().collect::<Vec<f32>>();
-        let widths = match &grid.fixed {
-            Some(specs) if s.rtl => {
-                let specs: Vec<Spec> = specs.iter().rev().copied().collect();
-                let joined: Vec<usize> = grid.joined.iter().rev().copied().collect();
-                turned(&distribute_fixed(&specs, &joined, total, grid.spacing.0))
-            }
-            Some(specs) => distribute_fixed(specs, &grid.joined, total, grid.spacing.0),
-            None if s.rtl => {
-                let cols: Vec<Column> = grid.cols.iter().rev().copied().collect();
-                turned(&distribute(&cols, total))
-            }
-            None => distribute(&grid.cols, total),
-        };
-        let mut cells: Vec<Vec<String>> = vec![Vec::new(); table.rows.len()];
-        let mut measured = false;
-
-        // What is left of a given height goes to the rows that ask for a share, or else
-        // to those that ask for nothing.
-        let row_height = |r: usize| {
-            let cells = table.rows[r].cells.iter().filter(|c| c.rowspan == 1);
-            table.rows[r].style.height.or_else(|| cells.filter_map(|c| c.node.style.height).next())
-        };
-        let gaps = grid.spacing.1 * (table.rows.len() + 1) as f32 + grid.rim(0) + grid.rim(2);
-        let height = height.map(|h| h - gaps).filter(|h| *h > 0.0);
-        let heights: Vec<Option<Len>> = (0..table.rows.len()).map(row_height).collect();
-        let some_share = heights.iter().any(|h| matches!(h, Some(Len::Pct(_))));
-        let shares: Vec<Option<f32>> = heights
-            .iter()
-            .map(|h| match h {
-                Some(Len::Pct(p)) => Some(*p),
-                None if !some_share => Some(1.0),
-                _ => None,
-            })
-            .collect();
-        let all_shares: f32 = shares.iter().flatten().sum();
-        let shared = shares.iter().all(Option::is_some);
+        let widths = grid.widths(width, s.rtl);
+        let heights = RowHeights::new(table, &grid, height);
         let around = (self.container, self.parent_height);
-        for (i, (p, cell)) in grid.cells.iter().enumerate() {
-            let cs = cell.node.style.clone();
-            let edges = grid.cell_edges(i, width);
-            let gaps = grid.spacing.0 * (p.colspan - 1) as f32;
-            let outer: f32 = widths[p.col..p.col + p.colspan].iter().sum::<f32>() + gaps;
-            let inner = (outer - edges[1] - edges[3]).max(0.0);
-
-            // Only known for sure if every row takes a share.
-            let inside = height
-                .filter(|_| shared && p.rowspan == 1 && all_shares > 0.0)
-                .and_then(|h| Some(h * shares[p.row]? / all_shares - edges[0] - edges[2]));
-            let pad = |i: usize| cs.padding[i].resolve(width);
-            self.container = Container { height: inside, edge: [-pad(0), pad(1), pad(2), pad(3)] };
-            self.parent_height = inside;
-            let mut body = String::new();
-            if let Kind::Flow(kids) = &cell.node.kind {
-                let flowed = self.contents(kids, inner);
-                body.push_str(&self.gap(flowed.top.value(), false));
-                body.push_str(&flowed.code);
-                body.push_str(&self.gap(flowed.bottom.value(), false));
-            } else if let Some(code) = self.boxed(&cell.node, 0.0, inner, inner, true) {
-                body.push_str(&code);
-            }
-            let (row, group) = (&table.rows[p.row].style, &table.rows[p.row].group);
-            let height = cs.height.or(row.height).and_then(Len::fixed).unwrap_or(0.0);
-            if height > 0.0 {
-                let pad = if cs.border_box { edges[0] + edges[2] } else { 0.0 };
-                let (w, h) = (self.pt(inner), self.pt((height - pad).max(0.0)));
-                body = format!("minh({h}, block(width: {w}, {{ {body} }}))");
-            }
-            if cs.opacity == 0.0 || !cs.visible {
-                body = format!("hide({{ {body} }})");
-            }
-
-            let mut args = format!("x: {}, y: {}", p.col, p.row);
-            if p.colspan > 1 {
-                let _ = write!(args, ", colspan: {}", p.colspan);
-            }
-            if p.rowspan > 1 {
-                let _ = write!(args, ", rowspan: {}", p.rowspan);
-            }
-            let _ = write!(args, ", inset: {}", self.sides(edges));
-            let background = [&cs, row, group].into_iter().find(|s| s.background.visible());
-            if let Some(from) = background {
-                let _ = write!(args, ", fill: {}", paint(from.background, from.opacity));
-            }
-            let borders = if s.collapse { &grid.borders[i] } else { &cs.border };
-            if let Some(stroke) = self.stroke(borders, &cs, s.collapse) {
-                let _ = write!(args, ", stroke: {stroke}");
-            }
-            match cs.valign {
-                VAlign::Middle => args.push_str(", align: horizon + left"),
-                VAlign::Bottom => args.push_str(", align: bottom + left"),
-                _ => {}
-            }
-            // Rows move to the next page whole, unless one is higher than a page.
-            if self.rough_height(&cell.node, outer) < self.page_height / 4.0 {
-                args.push_str(", breakable: false");
-            } else {
-                let limit = self.pt(self.page_height - edges[0] - edges[2]);
-                let _ = write!(args, ", breakable: tall({limit}, {}, {{\n{body}}})", self.pt(inner));
-                measured = true;
-            }
-            cells[p.row].push(format!("grid.cell({args}, {{\n{body}}}),\n"));
-        }
-
+        let cells: Vec<Drawn> = (0..grid.cells.len())
+            .map(|i| self.cell(&grid, table, i, &widths, width, &heights))
+            .collect();
         (self.container, self.parent_height) = around;
 
-        let columns: Vec<String> = widths.iter().map(|w| self.pt(*w)).collect();
-        let stretch = height.filter(|_| all_shares > 0.0);
-        if let Some(h) = stretch {
-            let share = |s: &Option<f32>| s.map_or("auto".to_string(), |s| format!("{s}fr"));
-            let rows: Vec<String> = shares.iter().map(share).collect();
-            let h = self.pt(h + grid.spacing.1 * (table.rows.len() - 1) as f32);
-            let _ = write!(out, "stretch({h}, ({},), rows => ", rows.join(", "));
+        // A header is repeated on every page, unless that leaves little room for the rest.
+        let mut repeat = if table.header_rows < table.rows.len() { table.header_rows } else { 0 };
+        let rough = self.rough_rows(table, &grid, &widths);
+        if rough[..repeat].iter().sum::<f32>() > self.page_height * 0.95 {
+            repeat = 0;
         }
-        let _ = write!(out, "grid(columns: ({},)", columns.join(", "));
-        if stretch.is_some() {
-            out.push_str(", rows: rows");
+        // A row moves to the next page whole, unless it is higher than a page. All its cells
+        // have to agree: one that may not break keeps the whole row on one page, and what
+        // runs off that is lost. `breakable` says so for every row, if need be by a name that
+        // the generated code gives a value.
+        let mut breakable = vec!["false".to_string(); table.rows.len()];
+        for cell in cells.iter().filter(|c| c.high && c.row >= repeat) {
+            for row in cell.row..cell.row + cell.rowspan {
+                breakable[row] = format!("high{row}");
+            }
         }
+        for cell in cells.iter().filter(|c| c.breaks) {
+            breakable[cell.row..cell.row + cell.rowspan].fill("true".to_string());
+        }
+
+        let columns = widths.iter().map(|w| self.pt(*w)).collect::<Vec<_>>().join(", ");
+        let mut grid_args = format!("columns: ({columns},)");
         let (gx, gy) = grid.spacing;
         if gx > 0.0 || gy > 0.0 {
             // The spacing also goes around the outside.
-            let _ = write!(out, ", column-gutter: {}, row-gutter: {}", self.pt(gx), self.pt(gy));
+            let _ = write!(grid_args, ", column-gutter: {}, row-gutter: {}", self.pt(gx), self.pt(gy));
         }
-        out.push_str(",\n");
-        let repeat = if table.header_rows < table.rows.len() { table.header_rows } else { 0 };
-        if repeat > 0 {
-            let _ = writeln!(out, "grid.header({}),", cells[..repeat].concat().concat());
+        let (mut before, mut header, mut rows) = (String::new(), String::new(), String::new());
+        let mut named = vec![false; cells.len()];
+        for (row, _) in breakable.iter().enumerate().filter(|(_, b)| b.starts_with("high")) {
+            let mut parts = String::new();
+            for (i, cell) in cells.iter().enumerate() {
+                let covers = cell.row <= row && row < cell.row + cell.rowspan;
+                if covers && (cell.rowspan == 1 || cell.high) {
+                    if !std::mem::replace(&mut named[i], true) {
+                        let _ = writeln!(before, "let cell{i} = {{\n{}}}", cell.body);
+                    }
+                    let _ =
+                        write!(parts, "({}, {}, cell{i}), ", self.pt(cell.around), self.pt(cell.inner));
+                }
+            }
+            let _ = writeln!(before, "let high{row} = tall(room, {parts})");
         }
-        out.push_str(&cells[repeat..].concat().concat());
-        out.push_str(if stretch.is_some() { "))\n" } else { ")\n" });
-        if measured {
-            out = format!("context {{\n{out}}}\n");
+        for (i, cell) in cells.iter().enumerate() {
+            let body = if named[i] { format!("cell{i}") } else { format!("{{\n{}}}", cell.body) };
+            let (out, breakable) = match cell.row {
+                row if row < repeat => (&mut header, "false"),
+                // Its rows go to the next page one by one, and so does what is in it.
+                _ if cell.rowspan > 1 => (&mut rows, "true"),
+                row => (&mut rows, breakable[row].as_str()),
+            };
+            let _ = write!(out, "grid.cell({}, breakable: {breakable}, {body}),\n", cell.args);
+        }
+        if !header.is_empty() {
+            if !before.is_empty() || rows.contains("(room, ") {
+                let height = format!("measure(grid({grid_args}, ..header)).height");
+                before = format!("let header = ({header})\nlet room = room - {height}\n{before}");
+                header = "..header".to_string();
+            }
+            header = format!("grid.header({header}),\n");
+        }
+
+        let mut code = match heights.stretch() {
+            Some(h) => {
+                let h = self.pt(h + grid.spacing.1 * (table.rows.len() - 1) as f32);
+                let shares = heights.shares.iter();
+                let shares = shares.map(|s| s.map_or("auto".to_string(), |s| format!("{s}fr")));
+                let shares = shares.collect::<Vec<_>>().join(", ");
+                format!("stretch({h}, ({shares},), rows => grid({grid_args}, rows: rows,\n{header}{rows}))\n")
+            }
+            None => format!("grid({grid_args},\n{header}{rows})\n"),
+        };
+        if !before.is_empty() {
+            code = format!("context {{\n{before}{code}}}\n");
         }
         let rim = [0, 1, 2, 3].map(|side| grid.rim(side) + if side % 2 == 0 { gy } else { gx });
         if rim.iter().any(|r| *r > 0.0) {
             let [top, right, bottom, left] = rim.map(|r| self.pt(r));
-            out = format!(
-                "pad(top: {top}, right: {right}, bottom: {bottom}, left: {left}, {{\n{out}}})\n"
+            code = format!(
+                "pad(top: {top}, right: {right}, bottom: {bottom}, left: {left}, {{\n{code}}})\n"
             );
         }
-        out
+        out + &code
+    }
+
+    /// One cell of a table that is `width` wide.
+    fn cell(
+        &mut self,
+        grid: &Grid,
+        table: &Table,
+        index: usize,
+        widths: &[f32],
+        width: f32,
+        heights: &RowHeights,
+    ) -> Drawn {
+        let (p, cell) = &grid.cells[index];
+        let cs = cell.node.style.clone();
+        let edges = grid.cell_edges(index, width);
+        let around = edges[0] + edges[2];
+        let outer = grid.cell_width(p, widths);
+        let inner = (outer - edges[1] - edges[3]).max(0.0);
+
+        let inside = heights.known(p).map(|h| h - around);
+        let pad = |i: usize| cs.padding[i].resolve(width);
+        self.container = Container { height: inside, edge: [-pad(0), pad(1), pad(2), pad(3)] };
+        self.parent_height = inside;
+        let mut body = String::new();
+        if let Kind::Flow(kids) = &cell.node.kind {
+            let flowed = self.contents(kids, inner);
+            body.push_str(&self.gap(flowed.top.value(), false));
+            body.push_str(&flowed.code);
+            body.push_str(&self.gap(flowed.bottom.value(), false));
+        } else if let Some(code) = self.boxed(&cell.node, 0.0, inner, inner, true) {
+            body.push_str(&code);
+        }
+        let (row, group) = (&table.rows[p.row].style, &table.rows[p.row].group);
+        let height = cs.height.or(row.height).and_then(Len::fixed).unwrap_or(0.0);
+        if height > 0.0 {
+            let height = if cs.border_box { (height - around).max(0.0) } else { height };
+            let (w, h, breakable) = (self.pt(inner), self.pt(height), self.may_break(height));
+            body = format!("minh({h}{breakable}, block(width: {w}, {{ {body} }}))\n");
+        }
+        if cs.opacity == 0.0 || !cs.visible {
+            body = format!("hide({{ {body} }})\n");
+        }
+        if around > 0.0 && body.contains("(room, ") {
+            body = format!("let room = room - {}\n{body}", self.pt(around));
+        }
+
+        let mut args = format!("x: {}, y: {}", p.col, p.row);
+        if p.colspan > 1 {
+            let _ = write!(args, ", colspan: {}", p.colspan);
+        }
+        if p.rowspan > 1 {
+            let _ = write!(args, ", rowspan: {}", p.rowspan);
+        }
+        let _ = write!(args, ", inset: {}", self.sides(edges));
+        let background = [&cs, row, group].into_iter().find(|s| s.background.visible());
+        if let Some(from) = background {
+            let _ = write!(args, ", fill: {}", paint(from.background, from.opacity));
+        }
+        let borders = if grid.borders.is_empty() { &cs.border } else { &grid.borders[index] };
+        if let Some(stroke) = self.stroke(borders, &cs, !grid.borders.is_empty()) {
+            let _ = write!(args, ", stroke: {stroke}");
+        }
+        match cs.valign {
+            VAlign::Middle => args.push_str(", align: horizon + left"),
+            VAlign::Bottom => args.push_str(", align: bottom + left"),
+            _ => {}
+        }
+        Drawn {
+            row: p.row,
+            rowspan: p.rowspan,
+            args,
+            body,
+            around,
+            inner,
+            high: self.rough_height(&cell.node, outer) > self.page_height / 4.0,
+            breaks: cell.node.has_page_break(),
+        }
+    }
+
+    /// About how high the rows of a table are.
+    pub(super) fn rough_rows(&self, table: &Table, grid: &Grid, widths: &[f32]) -> Vec<f32> {
+        let given = |row: &Row| row.style.height.and_then(Len::fixed).unwrap_or(0.0);
+        let mut heights: Vec<f32> = table.rows.iter().map(given).collect();
+        for (p, cell) in &grid.cells {
+            let height = self.rough_height(&cell.node, grid.cell_width(p, widths));
+            // What the rows a cell spans do not take goes to the last one.
+            let last = p.row + p.rowspan - 1;
+            let above: f32 = heights[p.row..last].iter().sum();
+            heights[last] = heights[last].max(height - above);
+        }
+        heights
     }
 
     pub(super) fn stroke(&self, borders: &[Border; 4], s: &Style, collapsed: bool) -> Option<String> {
@@ -353,6 +393,32 @@ pub(super) struct Grid<'t> {
 }
 
 impl Grid<'_> {
+    /// The width of every column in a table that is `width` wide, from left to right.
+    pub(super) fn widths(&self, width: f32, rtl: bool) -> Vec<f32> {
+        let total = width - self.spacing_total();
+        // What is left over in whole pixels goes by the order the columns come in.
+        let source = |n: usize| if rtl { self.joined.len() - 1 - n } else { n };
+        let count = 0..self.joined.len();
+        let widths = match &self.fixed {
+            Some(specs) => {
+                let specs: Vec<Spec> = count.clone().map(|n| specs[source(n)]).collect();
+                let joined: Vec<usize> = count.map(|n| self.joined[source(n)]).collect();
+                distribute_fixed(&specs, &joined, total, self.spacing.0)
+            }
+            None => {
+                let cols: Vec<Column> = count.map(|n| self.cols[source(n)]).collect();
+                distribute(&cols, total)
+            }
+        };
+        (0..widths.len()).map(|n| widths[source(n)]).collect()
+    }
+
+    /// The width of a cell with its padding, from those of the columns.
+    fn cell_width(&self, p: &Placed, widths: &[f32]) -> f32 {
+        let gaps = self.spacing.0 * (p.colspan - 1) as f32;
+        widths[p.col..p.col + p.colspan].iter().sum::<f32>() + gaps
+    }
+
     pub(super) fn spacing_total(&self) -> f32 {
         self.spacing.0 * (self.joined.len() + 1) as f32 + self.rim(3) + self.rim(1)
     }
@@ -385,6 +451,62 @@ impl Grid<'_> {
             }),
             None => edges(style, avail),
         }
+    }
+}
+
+/// A cell as Typst code.
+struct Drawn {
+    row: usize,
+    rowspan: usize,
+    /// The arguments of `grid.cell` that say where it is and what it looks like.
+    args: String,
+    body: String,
+    /// The height of its padding and borders, and the width inside them.
+    around: f32,
+    inner: f32,
+    /// Whether it may be higher than a page.
+    high: bool,
+    /// Whether it asks for a page break inside.
+    breaks: bool,
+}
+
+/// How a given height of the table goes to its rows: to those that ask for a share, or else
+/// to those that ask for nothing.
+struct RowHeights {
+    total: Option<f32>,
+    shares: Vec<Option<f32>>,
+    all: f32,
+}
+
+impl RowHeights {
+    fn new(table: &Table, grid: &Grid, height: Option<f32>) -> Self {
+        let gaps = grid.spacing.1 * (table.rows.len() + 1) as f32 + grid.rim(0) + grid.rim(2);
+        let own = |row: &Row| {
+            let cells = row.cells.iter().filter(|c| c.rowspan == 1);
+            row.style.height.or_else(|| cells.filter_map(|c| c.node.style.height).next())
+        };
+        let heights: Vec<Option<Len>> = table.rows.iter().map(own).collect();
+        let some_share = heights.iter().any(|h| matches!(h, Some(Len::Pct(_))));
+        let share = |height: &Option<Len>| match height {
+            Some(Len::Pct(p)) => Some(*p),
+            None if !some_share => Some(1.0),
+            _ => None,
+        };
+        let shares: Vec<Option<f32>> = heights.iter().map(share).collect();
+        let all = shares.iter().flatten().sum();
+        Self { total: height.map(|h| h - gaps).filter(|h| *h > 0.0), shares, all }
+    }
+
+    /// The height to stretch the rows to, if any of them can.
+    fn stretch(&self) -> Option<f32> {
+        self.total.filter(|_| self.all > 0.0)
+    }
+
+    /// The height of a cell with its padding. Only known for sure if every row takes a share.
+    fn known(&self, p: &Placed) -> Option<f32> {
+        let shared = self.shares.iter().all(Option::is_some);
+        let height = self.stretch().filter(|_| shared && p.rowspan == 1)?;
+        Some(height * self.shares[p.row]? / self.all)
     }
 }
 

@@ -37,11 +37,23 @@ pub(super) struct Part {
 
 /// Floats that are still open, and what flows beside them.
 pub(super) struct Band {
-    pub(super) left: (f32, String),
-    pub(super) right: (f32, String),
+    /// The floats on either side, with their widths, in the order they come in.
+    pub(super) left: Vec<(f32, String)>,
+    pub(super) right: Vec<(f32, String)>,
     pub(super) items: Vec<(f32, String, String)>,
     pub(super) gap: f32,
     pub(super) break_before: bool,
+}
+
+/// How deep blocks beside floats may be in each other. Every level is laid out twice, narrow
+/// and wide.
+const MAX_BESIDE: usize = 4;
+
+impl Band {
+    fn width(&self, side: Float) -> f32 {
+        let floats = if side == Float::Left { &self.left } else { &self.right };
+        floats.iter().map(|(width, _)| width).sum()
+    }
 }
 
 /// Block formatting state: one stack of boxes with collapsing margins.
@@ -79,6 +91,8 @@ pub(super) struct Solid {
     pub(super) hidden: bool,
     /// Not to be broken across pages if it fits on one.
     pub(super) whole: bool,
+    /// May be higher than a page, so nothing may keep it in one piece.
+    pub(super) long: bool,
     /// Margins of the content that reach outside the box.
     pub(super) top: Margin,
     pub(super) bottom: Margin,
@@ -116,7 +130,12 @@ impl Emitter<'_> {
     pub(super) fn flow(&mut self, kids: &[BoxNode], x: f32, width: f32, stack: &mut Stack) {
         for kid in kids {
             let s = kid.style.clone();
-            if matches!(s.position, Position::Absolute | Position::Fixed) {
+            // Typst draws a placed box on one page. What would run off that is better in the
+            // wrong place than lost.
+            let runs_off = |own: f32| self.rough_height(kid, own) > self.page_height;
+            if s.position == Position::Fixed
+                || s.position == Position::Absolute && !runs_off(self.fit(kid, width, width))
+            {
                 self.positioned(kid, x, width, stack);
                 continue;
             }
@@ -181,11 +200,11 @@ impl Emitter<'_> {
 
         let mut beside = None;
         if let Some(band) = &stack.band {
-            let (left, right) = (band.left.0, band.right.0);
+            let (left, right) = (band.width(Float::Left), band.width(Float::Right));
             let start = x.max(left);
             let room = (x + avail).min(stack.width - right) - start;
             let (min, _) = self.outer(node);
-            if min <= room {
+            if min <= room && self.beside < MAX_BESIDE {
                 beside = Some((start, room, left));
             } else {
                 self.close_band(stack);
@@ -197,7 +216,11 @@ impl Emitter<'_> {
             Some((start, room, left)) if !break_before => {
                 let (narrow_width, narrow_offset) = self.block_width(node, room);
                 let used = std::mem::replace(&mut self.marker, marker);
+                let fixed = self.fixed.len();
+                self.beside += 1;
                 let narrow = self.solid(node, narrow_width, room);
+                self.beside -= 1;
+                self.fixed.truncate(fixed); // they were added with the wide one
                 self.marker = used;
                 let narrow = narrow
                     .map_or(String::new(), |n| self.at(start - left + narrow_offset, narrow_width, &n));
@@ -221,12 +244,16 @@ impl Emitter<'_> {
     pub(super) fn at(&self, x: f32, width: f32, solid: &Solid) -> String {
         let (x, w) = (self.pt(x), self.pt(width));
         let args = &solid.args;
-        let make = if solid.whole { "whole" } else { "at" };
-        let mut code = format!("{make}({x}, {w}{args}, {{\n{}}})", solid.body);
+        let make = match solid.min_height {
+            Some(h) => format!("least({}{}, ", self.pt(h), self.may_break(h)),
+            None if solid.whole => "whole(room, ".to_string(),
+            None => "at(".to_string(),
+        };
+        let mut code = format!("{make}{x}, {w}{args}, {{\n{}}})", solid.body);
         if let Some((shadow, radius, opacity)) = solid.shadow {
             code = self.shaded(code, &x, width, shadow, radius, opacity);
         }
-        if let Some((dx, dy)) = solid.translate {
+        if let Some((dx, dy)) = solid.translate.filter(|_| !solid.long) {
             let len = |len| match len {
                 Len::Px(px) => format!("{} + 0%", self.pt(px)),
                 Len::Pct(pct) => format!("0pt + {pct}%"),
@@ -267,11 +294,13 @@ impl Emitter<'_> {
     }
 
     pub(super) fn wrap(&self, mut code: String, solid: &Solid) -> String {
-        if let Some(h) = solid.min_height {
-            code = format!("minh({}, {code})", self.pt(h));
-        }
         if let Some((dx, dy)) = solid.shift {
-            code = format!("move(dx: {}, dy: {}, {code})", self.pt(dx), self.pt(dy));
+            let (dx, dy, back_x, back_y) = (self.pt(dx), self.pt(dy), self.pt(-dx), self.pt(-dy));
+            code = match solid.long {
+                // `move` would keep it in one piece.
+                true => format!("pad(left: {dx}, right: {back_x}, {{ v({dy})\n{code}\nv({back_y}) }})"),
+                false => format!("move(dx: {dx}, dy: {dy}, {code})"),
+            };
         }
         if solid.hidden {
             code = format!("hide({code})");
@@ -279,15 +308,35 @@ impl Emitter<'_> {
         code
     }
 
+    /// The argument that lets a box of this height go on on the next page.
+    pub(super) fn may_break(&self, height: f32) -> &'static str {
+        if height > self.page_height / 2.0 {
+            ", breakable: true"
+        } else {
+            ""
+        }
+    }
+
     /// A box with everything that belongs inside its border. `None` when it has
     /// neither content nor size.
     pub(super) fn solid(&mut self, node: &BoxNode, width: f32, avail: f32) -> Option<Solid> {
         let s = node.style.clone();
         let mut solid = Solid::default();
-        let fixed_height = match s.height.filter(|_| !std::mem::take(&mut self.natural)) {
+        let mut fixed_height = match s.height.filter(|_| !std::mem::take(&mut self.natural)) {
             Some(Len::Pct(p)) => self.parent_height.map(|h| (h * p / 100.0).trunc()),
             other => other.and_then(Len::fixed),
         };
+        let mut min_height = s.min_height.and_then(Len::fixed).filter(|h| *h > 0.0);
+        let block = !matches!(node.kind, Kind::Table(_) | Kind::Image(_));
+        let moved = s.position == Position::Relative || s.translate != (Len::ZERO, Len::ZERO);
+        if block && (fixed_height.is_some() || moved) {
+            solid.long = self.rough_height(node, width) > self.page_height / 2.0;
+        }
+        if solid.long && !(s.clip && fixed_height.is_some_and(|h| h <= self.page_height)) {
+            // What runs out of a box of a given height ends with the page here, so this one
+            // grows with its content.
+            min_height = fixed_height.take().or(min_height);
+        }
         if s.opacity == 0.0 || !s.visible {
             if fixed_height == Some(0.0) {
                 return None;
@@ -304,7 +353,7 @@ impl Emitter<'_> {
         let inner_height =
             fixed_height.map(|h| if s.border_box { (h - edges[0] - edges[2]).max(0.0) } else { h });
         // Typst repeats an inset on each page a block goes on to. Padding is there once.
-        let split = fixed_height.is_none() && !matches!(node.kind, Kind::Table(_) | Kind::Image(_));
+        let split = fixed_height.is_none() && block;
         let pad = |i: usize| s.padding[i].resolve(avail);
         let edge = match split {
             true => [s.border[0].used(), pad(1), -s.border[2].used(), pad(3)],
@@ -352,7 +401,9 @@ impl Emitter<'_> {
             body.insert_str(0, &marker); // no line to go with
         }
         let has_edges = edges[0] + edges[2] > 0.0;
-        let height = fixed_height.map(|h| if s.border_box { h } else { h + edges[0] + edges[2] });
+        let outer = |h: f32| if s.border_box { h } else { h + edges[0] + edges[2] };
+        let height = fixed_height.map(outer);
+        solid.min_height = min_height.filter(|_| height.is_none()).map(outer);
         if empty && !has_edges && height.unwrap_or(0.0) == 0.0 && s.min_height.is_none() {
             return None;
         }
@@ -379,14 +430,11 @@ impl Emitter<'_> {
             let _ = write!(args, ", radius: {}", self.pt(radius));
         }
         // A table that runs into its row count would otherwise never fit.
-        if let Some(h) = height.filter(|_| !matches!(node.kind, Kind::Table(_) | Kind::Image(_))) {
+        if let Some(h) = height.filter(|_| block) {
             let clip = if s.clip { ", clip: true" } else { "" };
             let _ = write!(args, ", height: {}, breakable: false{clip}", self.pt(h));
-        } else if s.break_inside_avoid {
-            solid.whole = true;
-        }
-        if height.is_none() {
-            solid.min_height = s.min_height.and_then(Len::fixed).filter(|h| *h > 0.0);
+        } else {
+            solid.whole = s.break_inside_avoid && !node.has_page_break();
         }
         if s.position == Position::Relative {
             let offset = |start: usize, end: usize| {
@@ -401,7 +449,7 @@ impl Emitter<'_> {
         // Content taller than a fixed height runs over the edge, and does not push
         // what follows down.
         solid.body = match height {
-            Some(_) if !matches!(node.kind, Kind::Table(_) | Kind::Image(_)) => {
+            Some(_) if block => {
                 format!("over({}, {{\n{body}}})\n", self.pt(inner))
             }
             _ => body,
@@ -502,7 +550,7 @@ impl Emitter<'_> {
         let bottom = margin(2) + std::mem::take(&mut solid.bottom).value();
         let outer = left + width + right;
         if let Some(band) = &stack.band {
-            if band.left.0 + band.right.0 + outer > stack.width {
+            if band.width(Float::Left) + band.width(Float::Right) + outer > stack.width {
                 self.close_band(stack);
             }
         }
@@ -510,8 +558,8 @@ impl Emitter<'_> {
         let code = format!("{{ {}{body}\n{} }}", self.gap(top, false), self.gap(bottom, false));
         if stack.band.is_none() {
             stack.band = Some(Band {
-                left: (0.0, String::new()),
-                right: (0.0, String::new()),
+                left: Vec::new(),
+                right: Vec::new(),
                 items: Vec::new(),
                 gap: 0.0,
                 break_before: std::mem::take(&mut stack.break_next),
@@ -525,29 +573,36 @@ impl Emitter<'_> {
                 band.gap = above.value();
             }
         }
-        let widths = |a: f32, b: f32| format!("columns: ({}, {})", self.pt(a), self.pt(b));
         let band = stack.band.as_mut().expect("set above");
-        let slot = if s.float == Float::Left { &mut band.left } else { &mut band.right };
-        slot.1 = match (slot.1.is_empty(), s.float) {
-            (true, _) => code,
-            (false, Float::Left) => format!("grid({}, {}, {code})", widths(slot.0, outer), slot.1),
+        if s.float == Float::Left {
+            band.left.push((outer, code));
+        } else {
             // The next float to the right goes left of the ones before it.
-            (false, _) => format!("grid({}, {code}, {})", widths(outer, slot.0), slot.1),
-        };
-        slot.0 += outer;
+            band.right.insert(0, (outer, code));
+        }
+    }
+
+    /// Floats next to each other.
+    fn row(&self, floats: Vec<(f32, String)>) -> String {
+        if floats.is_empty() {
+            return "none".to_string();
+        }
+        let (widths, codes): (Vec<_>, Vec<_>) =
+            floats.into_iter().map(|(width, code)| (self.pt(width), code)).unzip();
+        format!("grid(columns: ({},), {})", widths.join(", "), codes.join(", "))
     }
 
     pub(super) fn close_band(&mut self, stack: &mut Stack) {
         let Some(band) = stack.band.take() else { return };
-        let middle = (stack.width - band.left.0 - band.right.0).max(0.0);
-        let columns =
-            format!("({}, {}, {})", self.pt(band.left.0), self.pt(middle), self.pt(band.right.0));
-        let or_none = |code: String| if code.is_empty() { "none".to_string() } else { code };
+        let (left, right) = (band.width(Float::Left), band.width(Float::Right));
+        let middle = (stack.width - left - right).max(0.0);
+        let columns = format!("({}, {}, {})", self.pt(left), self.pt(middle), self.pt(right));
         let items = band.items.into_iter().fold(String::new(), |mut out, (gap, narrow, wide)| {
-            let _ = writeln!(out, "({}, {}, {wide}),", self.pt(gap), or_none(narrow));
+            let narrow = if narrow.is_empty() { "none" } else { &narrow };
+            let _ = writeln!(out, "({}, {narrow}, {wide}),", self.pt(gap));
             out
         });
-        let (left, right) = (or_none(band.left.1), or_none(band.right.1));
+        let (left, right) = (self.row(band.left), self.row(band.right));
         let code = format!("beside({columns}, {left}, {right}, ({items}))");
         stack.parts.push(Part { gap: band.gap, break_before: band.break_before, overlay: false, code });
     }

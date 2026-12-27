@@ -3,13 +3,22 @@
 #set par(leading: 0pt, spacing: 0pt, first-line-indent: 0pt)
 #set block(spacing: 0pt)
 #set grid(inset: 0pt, stroke: none, align: top + left)
-#let at(x, w, ..args) = pad(left: x, block(width: w, ..args))
-// A box that moves to the next page rather than break, unless it is higher than a page:
-// Typst would let the rest run off the paper.
-#let whole(x, w, ..args) = layout(size => {
-  let fits = measure(block(width: w, ..args)).height <= size.height
-  pad(left: x, block(width: w, breakable: not fits, ..args))
-})
+#let at(x, w, ..args) = {
+  let body = block(width: w, ..args)
+  if x == 0pt { body } else { pad(left: x, body) }
+}
+// A box that moves to the next page rather than break, unless it is higher than `room`, which
+// is what a page has for it: Typst would let the rest run off the paper.
+#let whole(room, x, w, ..args) = context {
+  let fits = measure(block(width: w, ..args)).height <= room
+  at(x, w, breakable: not fits, ..args)
+}
+// A box at least `h` high.
+#let least(h, x, w, breakable: false, ..args) = context {
+  if measure(block(width: w, ..args)).height < h {
+    at(x, w, height: h, breakable: breakable, ..args)
+  } else { at(x, w, ..args) }
+}
 // A box moved by a share of its own size.
 #let shifted(w, x, y, body) = context {
   let h = measure(body).height
@@ -17,10 +26,10 @@
 }
 // A box with a soft shadow: a few faint ones on top of each other, `sizes` saying how far
 // each sticks out. None for a box higher than a page.
-#let shaded(limit, x, w, dx, dy, radius, sizes, color, body) = context {
+#let shaded(room, x, w, dx, dy, radius, sizes, color, body) = context {
   let h = measure(body).height
   // `place` counts from the top of the box it is in, so the two get a box of their own.
-  if h <= limit {
+  if h <= room {
     block({
       for e in sizes {
         place(top + left, dx: x + dx - e, dy: dy - e, rect(width: calc.max(0pt, w + 2 * e), height: calc.max(0pt, h + 2 * e), radius: calc.max(0pt, radius + e), fill: color))
@@ -29,12 +38,12 @@
     })
   } else { body }
 }
-#let tall(limit, w, body) = measure(block(width: w, body)).height > limit
+// Whether a table row is higher than `room`: `cells` holds the padding, width and content.
+#let tall(room, ..cells) = cells.pos().any(((around, w, body)) => around + measure(block(width: w, body)).height > room)
 #let strut(top, bottom) = box(width: 0pt, height: top + bottom, baseline: bottom)
-// A box at least `h` high.
-#let minh(h, body) = context {
-  let need = measure(body).height
-  if need < h { block(height: h, breakable: false, body) } else { body }
+// The same for what is in a table cell, which draws its own box.
+#let minh(h, breakable: false, body) = context {
+  if measure(body).height < h { block(height: h, breakable: breakable, body) } else { body }
 }
 // Content in a box of fixed height, which it may run out of. Typst would lay it out
 // in the height there is, and stack what does not fit on one spot.
