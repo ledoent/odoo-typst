@@ -51,7 +51,11 @@ impl Emitter<'_> {
                     }
                     None => preferred(&grid.cols),
                 };
-                (min + grid.spacing_total(), max.max(grid.wanted) + grid.spacing_total())
+                let spacing = grid.spacing_total();
+                let words = |caption: &BoxNode| self.outer(caption).0 - extra;
+                let caption = table.captions.iter().map(words).fold(0.0, f32::max);
+                let min = (min + spacing).max(caption);
+                (min, (max.max(grid.wanted) + spacing).max(min))
             }
             Kind::Image(_) => unreachable!("returned above"),
         };
@@ -118,6 +122,13 @@ impl Emitter<'_> {
                     line += self.text_width(text, style);
                     if !style.white_space.wraps() {
                         word += self.text_width(text, style);
+                        continue;
+                    }
+                    if style.break_all {
+                        let letters =
+                            text.chars().map(|c| self.text_width(c.encode_utf8(&mut [0; 4]), style));
+                        min = letters.fold(min.max(word), f32::max);
+                        word = 0.0;
                         continue;
                     }
                     for (n, piece) in text.split(' ').enumerate() {

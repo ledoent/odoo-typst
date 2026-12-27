@@ -44,14 +44,17 @@ struct Rule {
     decls: Arc<Vec<Decl>>,
 }
 
-/// An `@font-face` rule: which file provides a family at a weight and style.
+/// An `@font-face` rule: a family has a font of this weight and slant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontFace {
+    /// In lower case.
     pub family: String,
     pub weight: u16,
     pub italic: bool,
-    pub files: Vec<String>,
 }
+
+/// How deep `@media` rules may be in each other.
+const MAX_NESTING: usize = 16;
 
 #[derive(Default)]
 pub struct Stylesheet {
@@ -66,11 +69,11 @@ pub struct Stylesheet {
 impl Stylesheet {
     pub fn parse(css: &str) -> Self {
         let mut sheet = Self::default();
-        sheet.add_rules(css);
+        sheet.add_rules(css, 0);
         sheet
     }
 
-    fn add_rules(&mut self, css: &str) {
+    fn add_rules(&mut self, css: &str, nesting: usize) {
         let mut p = Parser::new(css);
         loop {
             p.skip_whitespace();
@@ -78,8 +81,7 @@ impl Stylesheet {
             let at_rule = match p.next() {
                 Err(_) => return,
                 Ok(Token::AtKeyword(name)) => Some(name.to_ascii_lowercase()),
-                Ok(Token::CDO | Token::CDC | Token::Semicolon) => continue,
-                Ok(Token::CurlyBracketBlock) => continue,
+                Ok(Token::CDO | Token::CDC | Token::CurlyBracketBlock) => continue,
                 Ok(_) => None,
             };
             let has_block = loop {
@@ -103,7 +105,9 @@ impl Stylesheet {
             });
             match at_rule.as_deref() {
                 None => self.add_style_rule(prelude, body),
-                Some("media") if media_applies(&prelude["@media".len()..]) => self.add_rules(body),
+                Some("media") if nesting < MAX_NESTING && media_applies(&prelude["@media".len()..]) => {
+                    self.add_rules(body, nesting + 1)
+                }
                 Some("font-face") => self.add_font_face(body),
                 Some(_) => {}
             }
@@ -111,29 +115,17 @@ impl Stylesheet {
     }
 
     fn add_style_rule(&mut self, prelude: &str, body: &str) {
-        let decls = parse_declarations(body);
-        if decls.is_empty() || TOO_NEW.iter().any(|name| prelude.contains(name)) {
-            return;
-        }
-        let decls = Arc::new(decls);
-        for text in split_top_level(prelude, ',') {
-            // The parser here knows no `:hover` and the like, which are valid but
-            // never match in print. They must not take the rest of their list down
-            // with them, so each selector is parsed alone.
-            let (text, pseudo) = split_pseudo_element(text.trim());
-            let mut input = Parser::new(&text);
-            let Ok(list) = SelectorList::parse(&SelParser, &mut input, ParseRelative::No) else {
-                continue;
-            };
+        let decls = Arc::new(parse_declarations(body));
+        let prelude = strip_comments(prelude);
+        // One selector that the old engine cannot read costs the whole rule.
+        let selectors: Option<Vec<_>> =
+            split_top_level(&prelude, ',').into_iter().map(parse_selector).collect();
+        for (list, pseudo) in selectors.filter(|_| !decls.is_empty()).into_iter().flatten() {
             for selector in list.slice() {
                 let index = self.rules.len() as u32;
                 self.bucket(selector).push(index);
-                self.rules.push(Rule {
-                    selector: selector.clone(),
-                    pseudo,
-                    order: index,
-                    decls: decls.clone(),
-                });
+                let (selector, decls) = (selector.clone(), decls.clone());
+                self.rules.push(Rule { selector, pseudo, order: index, decls });
             }
         }
     }
@@ -158,51 +150,82 @@ impl Stylesheet {
     }
 
     fn add_font_face(&mut self, body: &str) {
-        let mut face = FontFace { family: String::new(), weight: 400, italic: false, files: Vec::new() };
+        let mut face = FontFace { family: String::new(), weight: 400, italic: false };
         for d in parse_declarations(body) {
             match d.prop.as_str() {
-                "font-family" => face.family = unquote(&d.value),
-                "font-weight" => {
-                    face.weight = match d.value.trim() {
-                        "bold" => 700,
-                        v => v.parse().unwrap_or(400),
-                    }
-                }
-                "font-style" => face.italic = d.value.trim() != "normal",
-                "src" => {
-                    for part in d.value.split("url(").skip(1) {
-                        let url = unquote(part.split(')').next().unwrap_or("").trim());
-                        let path = url.split(['?', '#']).next().unwrap_or("");
-                        if let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) {
-                            face.files.push(name.to_string());
-                        }
-                    }
-                }
+                "font-family" => face.family = unquote(&d.value).to_lowercase(),
+                "font-weight" if d.value == "bold" => face.weight = 700,
+                "font-weight" => face.weight = d.value.parse().unwrap_or(400),
+                "font-style" => face.italic = d.value != "normal",
                 _ => {}
             }
         }
-        if !face.family.is_empty() && !face.files.is_empty() {
-            self.font_faces.push(face);
-        }
+        self.font_faces.push(face);
     }
 }
 
-/// Selector syntax the old engine rejects, and with it the whole rule.
-const TOO_NEW: &[&str] = &[
-    ":is(",
-    ":where(",
-    ":has(",
-    ":focus-visible",
-    ":focus-within",
-    ":placeholder-shown",
-    "::placeholder",
-    "::marker",
-    "::file-selector-button",
-    ":-moz-",
-    "::-moz-",
-    ":-ms-",
-    "::-ms-",
+/// What the old engine can select by and no element on paper ever is.
+const NEVER: &[&str] = &[
+    "hover",
+    "active",
+    "focus",
+    "visited",
+    "target",
+    "enabled",
+    "disabled",
+    "checked",
+    "indeterminate",
+    "default",
+    "valid",
+    "invalid",
+    "required",
+    "optional",
+    "read-only",
+    "read-write",
+    "in-range",
+    "out-of-range",
+    "selection",
+    "first-line",
+    "first-letter",
 ];
+
+/// Read one selector. Nothing if the old engine could not.
+fn parse_selector(text: &str) -> Option<(SelectorList<Simple>, Pseudo)> {
+    let (text, pseudo) = split_pseudo_element(text.trim());
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(':') {
+        out.push_str(&rest[..at]);
+        let after = rest[at..].trim_start_matches(':');
+        let end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(after.len());
+        let (name, colons) = (&after[..end], &rest[at..rest.len() - after.len()]);
+        rest = &after[end..];
+        let is_text = out.ends_with('\\') || out.rfind('[') > out.rfind(']');
+        match name {
+            _ if is_text => out.extend([colons, name]),
+            // Newer than that engine.
+            "is" | "where" | "has" => return None,
+            "not" if !is_simple(rest.strip_prefix('(')?) => return None,
+            "link" => out.push_str("[href]"),
+            // A class that nothing has. It counts as much, and `:not()` of it is always true.
+            _ if NEVER.contains(&name) || name.starts_with("-webkit-") => out.push_str(".\\:never"),
+            _ => out.extend([colons, name]),
+        }
+    }
+    out.push_str(rest);
+    let list = SelectorList::parse(&SelParser, &mut Parser::new(&out), ParseRelative::No).ok()?;
+    Some((list, pseudo))
+}
+
+/// Whether `:not(` is followed by a single tag, class or the like, and not by several.
+fn is_simple(argument: &str) -> bool {
+    let argument = argument.split(['(', ')']).next().unwrap_or("").trim();
+    if argument.starts_with('[') {
+        return argument.find(']') == Some(argument.len() - 1);
+    }
+    let after = argument.trim_start_matches(':').get(1..).unwrap_or("");
+    !argument.starts_with(":not") && !after.contains(['.', '#', ':', '[', ',', ' ', '>', '+', '~'])
+}
 
 /// Origin, specificity, sheet and order. The built-in sheet comes first and loses to the
 /// author sheets whatever its specificity; those compete with each other on specificity.
@@ -298,56 +321,75 @@ pub fn parse_declarations(body: &str) -> Vec<Decl> {
             if value.is_empty() || prop.starts_with("--") || too_new.iter().any(|f| value.contains(f)) {
                 return None;
             }
-            Some(Decl { prop: prop.to_ascii_lowercase(), value: value.to_string(), important })
+            Some(Decl { prop: prop.to_ascii_lowercase(), value: normalize(value), important })
         })
         .flat_map(|decl| if decl.prop == "font" { font_parts(&decl) } else { vec![decl] })
         .collect()
 }
 
-/// What `font: italic bold 12px/1.5 Lato, sans-serif` stands for. Nothing if it has no
-/// size and family: then it is not valid, or names a font of the window system.
-fn font_parts(font: &Decl) -> Vec<Decl> {
-    let names = ["font-style", "font-weight", "font-size", "line-height", "font-family"];
-    let mut values = ["normal"; 5].map(String::from);
-    if matches!(font.value.as_str(), "inherit" | "unset") {
-        values = std::array::from_fn(|_| font.value.clone());
-    } else {
-        let mut rest = font.value.as_str();
-        loop {
-            let Some((word, after)) = rest.split_once(char::is_whitespace) else {
-                return Vec::new();
-            };
-            rest = after.trim_start();
-            match word {
-                "normal" | "small-caps" => {}
-                "italic" | "oblique" => values[0] = word.into(),
-                "bold" | "bolder" | "lighter" => values[1] = word.into(),
-                _ if word.len() == 3 && word.parse::<u16>().is_ok() => values[1] = word.into(),
-                _ => {
-                    // `12px/1.5`, also with spaces around the slash.
-                    let (size, mut height) = word.split_once('/').unwrap_or((word, ""));
-                    values[2] = size.into();
-                    if let Some(after) = rest.strip_prefix('/') {
-                        rest = after.trim_start();
-                        height = "";
-                    }
-                    if height.is_empty() && (word.ends_with('/') || font.value.contains(" /")) {
-                        let Some((next, after)) = rest.split_once(char::is_whitespace) else {
-                            return Vec::new();
-                        };
-                        (height, rest) = (next, after.trim_start());
-                    }
-                    if !height.is_empty() {
-                        values[3] = height.into();
-                    }
-                    values[4] = rest.into();
-                    break;
+/// A value with single blanks, and in lower case but for strings and addresses.
+fn normalize(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut verbatim_until = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match verbatim_until {
+            _ if c == '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            Some(end) => {
+                out.push(c);
+                verbatim_until = Some(end).filter(|end| c != *end);
+            }
+            None if c.is_ascii_whitespace() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            None => {
+                out.push(c.to_ascii_lowercase());
+                match c {
+                    '"' | '\'' => verbatim_until = Some(c),
+                    '(' if out.ends_with("url(") => verbatim_until = Some(')'),
+                    _ => {}
                 }
             }
         }
     }
-    let parts = names.into_iter().zip(values);
-    parts.map(|(prop, value)| Decl { prop: prop.into(), value, important: font.important }).collect()
+    out
+}
+
+/// What `font: italic bold 12px/1.5 Lato, sans-serif` stands for. Nothing if it has no
+/// size and family: then it is not valid, or names a font of the window system.
+fn font_parts(font: &Decl) -> Vec<Decl> {
+    const NAMES: [&str; 5] = ["font-style", "font-weight", "font-size", "line-height", "font-family"];
+    let part = |(prop, value): (&str, &str)| Decl {
+        prop: prop.into(),
+        value: value.into(),
+        important: font.important,
+    };
+    if matches!(font.value.as_str(), "inherit" | "initial") {
+        return NAMES.map(|name| part((name, &font.value))).into();
+    }
+    let value = font.value.replace(" /", "/").replace("/ ", "/");
+    let mut values = ["normal"; 5];
+    let mut rest = value.as_str();
+    while let Some((word, after)) = rest.split_once(' ') {
+        rest = after;
+        match word {
+            "normal" | "small-caps" => {}
+            "italic" | "oblique" => values[0] = word,
+            "bold" | "bolder" | "lighter" => values[1] = word,
+            _ if word.len() == 3 && word.parse::<u16>().is_ok() => values[1] = word,
+            _ => {
+                let (size, height) = word.split_once('/').unwrap_or((word, "normal"));
+                (values[2], values[3], values[4]) = (size, height, rest);
+                return NAMES.into_iter().zip(values).map(part).collect();
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn strip_comments(s: &str) -> String {
@@ -355,7 +397,8 @@ fn strip_comments(s: &str) -> String {
     let mut rest = s;
     while let Some(start) = rest.find("/*") {
         out.push_str(&rest[..start]);
-        rest = rest[start..].find("*/").map_or("", |end| &rest[start + end + 2..]);
+        let comment = &rest[start + 2..];
+        rest = comment.find("*/").map_or("", |end| &comment[end + 2..]);
     }
     out.push_str(rest);
     out
@@ -423,10 +466,13 @@ fn split_pseudo_element(selector: &str) -> (String, Pseudo) {
 /// never asks wkhtmltopdf for `print`, and with a viewport of zero width.
 fn media_applies(query: &str) -> bool {
     query.to_ascii_lowercase().split(',').any(|q| {
-        q.split(" and ").all(|part| {
-            let part = part.trim().trim_start_matches("only ").trim();
+        let q = q.trim();
+        let (q, wanted) = q.strip_prefix("not ").map_or((q, true), |q| (q, false));
+        let matches = q.trim_start_matches("only ").split(" and ").all(|part| {
+            let part = part.trim();
             matches!(part, "" | "all" | "screen") || part.starts_with("(max-width")
-        })
+        });
+        matches == wanted
     })
 }
 
@@ -485,6 +531,11 @@ mod tests {
         assert_eq!(color("@media (min-width:1px){p{color:red}}"), None);
         assert_eq!(color("@media screen and (max-width:300px){p{color:red}}").unwrap(), "red");
         assert_eq!(color("@media print{p{color:red}}"), None);
+        assert_eq!(color("@media not print{p{color:red}}").unwrap(), "red");
+        assert_eq!(color("@media not screen{p{color:red}}"), None);
+        let deep = |n| format!("{}p{{color:red}}{}", "@media all{".repeat(n), "}".repeat(n));
+        assert_eq!(winner(&deep(5), html, "p", "color").unwrap(), "red");
+        assert_eq!(winner(&deep(10_000), html, "p", "color"), None);
         assert_eq!(color("@media (prefers-reduced-motion:reduce){p{color:red}}"), None);
     }
 
@@ -494,6 +545,43 @@ mod tests {
         let color = |css| winner(css, html, "p", "color");
         assert_eq!(color("p{color:red;color:var(--c)}").unwrap(), "red");
         assert_eq!(color("p{color:red}p:focus-visible,p{color:blue}").unwrap(), "red");
+    }
+
+    #[test]
+    fn a_selector_the_old_engine_cannot_read_drops_the_rule() {
+        let html = "<p class='x y'><a href='#'>x</a></p>";
+        let color = |css, tag| winner(css, html, tag, "color");
+        for unknown in [
+            ":focus-visible",
+            ":is(p)",
+            "p:has(a)",
+            "::marker",
+            ":not(.a, .b)",
+            ":not(.a.b)",
+            ":not(:not(p))",
+        ] {
+            let css = format!("p, {unknown} {{ color: red }}");
+            assert_eq!(winner(&css, html, "p", "color"), None, "{unknown}");
+        }
+        assert_eq!(color("; p { color: red }", "p"), None);
+        assert_eq!(color("p { color: red };", "p").unwrap(), "red");
+        // Known, but never true on paper.
+        assert_eq!(color("p:hover, p::selection { color: red }", "p"), None);
+        assert_eq!(color("p:not(:hover) { color: red }", "p").unwrap(), "red");
+        assert_eq!(color("p:not(:first-child) { color: red }", "p"), None);
+        assert_eq!(color("a:link { color: red }", "a").unwrap(), "red");
+        assert_eq!(color("a[href='a:hover'], a[href='#'] { color: red }", "a").unwrap(), "red");
+        // It counts as much as a class.
+        assert_eq!(color("p:not(:hover) { color: red } p { color: blue }", "p").unwrap(), "red");
+    }
+
+    #[test]
+    fn values_come_with_single_blanks_and_in_lower_case() {
+        let value = |css| parse_declarations(css).remove(0).value;
+        assert_eq!(value("Margin: 1PX\n\t  Auto"), "1px auto");
+        assert_eq!(value("content: 'A  \\'B' ATTR(Title)"), "'A  \\'B' attr(title)");
+        assert_eq!(value("background: URL(A  B.png) RED"), "url(A  B.png) red");
+        assert_eq!(value("color: /*/ red; */ blue"), "blue");
     }
 
     #[test]
@@ -515,7 +603,7 @@ mod tests {
         let d = parse_declarations("background:url('data:a;b,c'); /* x: y; */ color : RED !important");
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].value, "url('data:a;b,c')");
-        assert_eq!((d[1].prop.as_str(), d[1].value.as_str(), d[1].important), ("color", "RED", true));
+        assert_eq!((d[1].prop.as_str(), d[1].value.as_str(), d[1].important), ("color", "red", true));
     }
 
     #[test]
@@ -523,9 +611,7 @@ mod tests {
         let s = Stylesheet::parse(
             "@font-face{font-family:'Lato';src:url('./x/Lato-Bol-webfont.woff?v=1') format('woff'),url(/f/Lato-Bol-webfont.ttf);font-weight:700}",
         );
-        assert_eq!(s.font_faces[0].family, "Lato");
-        assert_eq!(s.font_faces[0].weight, 700);
-        assert_eq!(s.font_faces[0].files, ["Lato-Bol-webfont.woff", "Lato-Bol-webfont.ttf"]);
+        assert_eq!(s.font_faces, [FontFace { family: "lato".into(), weight: 700, italic: false }]);
     }
 
     #[test]
@@ -542,11 +628,11 @@ mod tests {
                 format!("font-family={family}"),
             ]
         };
-        assert_eq!(parts("font:10px/20px Arial"), rest("normal", "normal", "10px", "20px", "Arial"));
+        assert_eq!(parts("font:10px/20px Arial"), rest("normal", "normal", "10px", "20px", "arial"));
         let long = "font: italic 700 1.2em 'Open Sans', serif";
         assert_eq!(parts(long), rest("italic", "700", "1.2em", "normal", "'Open Sans', serif"));
         for spaced in ["font: 9pt / 1.5 Lato", "font: 9pt/ 1.5 Lato", "font: 9pt /1.5 Lato"] {
-            assert_eq!(parts(spaced), rest("normal", "normal", "9pt", "1.5", "Lato"));
+            assert_eq!(parts(spaced), rest("normal", "normal", "9pt", "1.5", "lato"));
         }
         assert_eq!(parts("font: inherit")[4], "font-family=inherit");
         assert!(parts("font: menu").is_empty());

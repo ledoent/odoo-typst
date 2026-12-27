@@ -1,6 +1,7 @@
 //! Lines of text, and the images and boxes in them.
 
 use std::fmt::Write;
+use std::rc::Rc;
 
 use super::{edges, literal, paint, Emitter, HAIRLINE};
 use crate::boxes::{BoxNode, ImageBox, Item, Kind};
@@ -73,14 +74,7 @@ impl Emitter<'_> {
                 Item::Text { text, style, href } => {
                     let fresh = n == 0 || matches!(items[n - 1], Item::Break);
                     for text in self.run(text, style, strut, width, fresh) {
-                        match href {
-                            Some(url) => {
-                                let _ = writeln!(body, "link({}, {text})", literal(url));
-                            }
-                            None => {
-                                let _ = writeln!(body, "{text}");
-                            }
-                        }
+                        let _ = writeln!(body, "{}", linked(text, href));
                     }
                 }
                 Item::Break => body.push_str("linebreak()\n"),
@@ -254,6 +248,11 @@ impl Emitter<'_> {
         width: f32,
         fresh: bool,
     ) -> Vec<String> {
+        if style.break_all && style.white_space.wraps() {
+            // With a place to break after each letter.
+            let text: String = text.chars().flat_map(|c| [c, '\u{200b}']).collect();
+            return vec![self.text(&text, style, strut)];
+        }
         if !style.white_space.wraps() {
             let mut text = text.replace(' ', "\u{a0}");
             if style.rtl && text.trim_matches('\u{a0}').contains('\u{a0}') {
@@ -301,11 +300,21 @@ impl Emitter<'_> {
                     continue;
                 }
                 // Only what does not fit on a line of its own is cut anywhere.
-                if !(fresh && code.is_empty()) {
-                    code.push("linebreak()".into());
+                let mut line = String::new();
+                let mut used = if fresh && code.is_empty() { 0.0 } else { f32::INFINITY };
+                for c in piece.chars() {
+                    let wide = self.faces.measure(c.encode_utf8(&mut [0; 4]), style);
+                    if used + wide > width {
+                        if !line.is_empty() {
+                            code.push(self.unbroken(&std::mem::take(&mut line), style, strut));
+                        }
+                        code.push("linebreak()".into());
+                        used = 0.0;
+                    }
+                    line.push(c);
+                    used += wide;
                 }
-                let cut: String = piece.chars().flat_map(|c| [c, '\u{200b}']).collect();
-                code.push(self.text(&cut, style, strut));
+                code.push(self.unbroken(&line, style, strut));
             }
         }
         if !plain.is_empty() {
@@ -361,6 +370,15 @@ impl Emitter<'_> {
         if style.strike {
             code = format!("strike({code})");
         }
+        if style.mark.visible() {
+            let (above, below) = self.faces.face(style).letters(style);
+            code = format!(
+                "highlight(fill: {}, top-edge: {}, bottom-edge: {}, {code})",
+                paint(style.mark, style.opacity),
+                self.pt(above),
+                self.pt(-below)
+            );
+        }
         code
     }
 
@@ -374,7 +392,7 @@ impl Emitter<'_> {
             "font: ({},), size: {}, weight: {}, fill: {}, top-edge: {}, bottom-edge: {}",
             families.join(", "),
             self.pt(style.text_size()),
-            style.font_weight.clamp(100, 900),
+            face.weight,
             paint(style.color, style.opacity),
             self.pt(top.max(strut.0)),
             self.pt(self.slack - bottom.max(strut.1)),
@@ -419,12 +437,16 @@ impl Emitter<'_> {
         }
         let fit =
             if image.stretch || s.width.is_some() && s.height.is_some() { "stretch" } else { "contain" };
-        format!(
-            "image({}, width: {}, height: {}, fit: \"{fit}\")\n",
-            literal(&image.path),
-            self.pt(w),
-            self.pt(h)
-        )
+        let (path, w, h) = (literal(&image.path), self.pt(w), self.pt(h));
+        let code = format!("image({path}, width: {w}, height: {h}, fit: \"{fit}\")");
+        linked(code, &image.href) + "\n"
+    }
+}
+
+fn linked(code: String, href: &Option<Rc<str>>) -> String {
+    match href {
+        Some(url) => format!("link({}, {code})", literal(url)),
+        None => code,
     }
 }
 

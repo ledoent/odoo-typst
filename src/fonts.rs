@@ -15,6 +15,7 @@ use typst::layout::Abs;
 use typst::text::{Font, FontInstance, FontStretch, FontStyle, FontVariant, FontVariations, FontWeight};
 use typst_kit::fonts::{self, FontStore};
 
+use crate::css::FontFace;
 use crate::style::{whole, LineHeight, Style};
 use crate::woff;
 
@@ -77,19 +78,6 @@ impl FontLibrary {
         Ok(Self { store })
     }
 
-    pub fn from_files(files: &[&Path]) -> Self {
-        let mut store = FontStore::new();
-        for file in files {
-            let data = Bytes::new(std::fs::read(file).unwrap_or_default());
-            store.extend(Font::iter(data).map(|f| {
-                let info = f.info().clone();
-                (f, info)
-            }));
-        }
-        store.extend(fonts::embedded());
-        Self { store }
-    }
-
     /// The installed families a CSS `font-family` list maps to, best first.
     fn families(&self, css: &[String]) -> Vec<String> {
         let book = self.store.book();
@@ -137,6 +125,8 @@ fn unpack_all(dir: &Path, out: &mut Vec<Font>) {
 /// A resolved font for one combination of family, weight and slant.
 pub struct Face {
     pub families: Vec<String>,
+    /// The weight there is a font for.
+    pub weight: u16,
     /// The face of the first family, then the fallbacks.
     instances: Vec<FontInstance>,
     /// Em-relative ascent and descent, as browsers use them for line boxes.
@@ -175,15 +165,17 @@ impl Face {
         total
     }
 
-    /// Ascent and descent in whole pixels. FreeType first rounds them to 1/64.
-    fn pixels(&self, size: f32) -> (f32, f32) {
+    /// How far letters reach above and below the baseline, in whole pixels.
+    pub fn letters(&self, style: &Style) -> (f32, f32) {
+        let size = style.text_size();
+        // FreeType first rounds to 1/64.
         let up = |em: f32| ((em * size * 64.0).round() / 64.0).ceil();
         (up(self.ascent), up(self.descent))
     }
 
     /// The height of a line of text without extra room, in whole pixels.
     pub fn height(&self, style: &Style) -> f32 {
-        let (ascent, descent) = self.pixels(style.text_size());
+        let (ascent, descent) = self.letters(style);
         ascent + descent
     }
 
@@ -191,7 +183,7 @@ impl Face {
     /// pixels as the old WebKit has them.
     pub fn line_edges(&self, style: &Style) -> (f32, f32) {
         let size = style.text_size();
-        let (ascent, descent) = self.pixels(size);
+        let (ascent, descent) = self.letters(style);
         let height = match style.line_height {
             LineHeight::Normal => {
                 let spacing = (self.ascent + self.descent + self.line_gap) * size;
@@ -206,7 +198,7 @@ impl Face {
 
     /// The empty space at the bottom of a line, below its letters.
     pub fn below(&self, style: &Style) -> f32 {
-        (self.line_edges(style).1 - self.pixels(style.text_size()).1).max(0.0)
+        (self.line_edges(style).1 - self.letters(style).1).max(0.0)
     }
 }
 
@@ -225,12 +217,34 @@ type FaceKey = (Rc<Vec<String>>, u16, bool);
 /// Per-render cache of resolved faces.
 pub struct Faces<'a> {
     library: &'a FontLibrary,
+    /// What the stylesheets have fonts for. A folder may hold more weights than that, which
+    /// a browser would not know about.
+    declared: Vec<FontFace>,
     cache: RefCell<HashMap<FaceKey, Rc<Face>>>,
 }
 
 impl<'a> Faces<'a> {
-    pub fn new(library: &'a FontLibrary) -> Self {
-        Self { library, cache: RefCell::default() }
+    pub fn new(library: &'a FontLibrary, declared: Vec<FontFace>) -> Self {
+        Self { library, declared, cache: RefCell::default() }
+    }
+
+    /// The weight of a family's font that comes closest to the wanted one, by the rules of CSS.
+    fn weight(&self, families: &[String], wanted: u16, italic: bool) -> u16 {
+        let main = families.first().map(|f| f.to_lowercase()).unwrap_or_default();
+        let of_family = || self.declared.iter().filter(|f| f.family == main);
+        let slanted = of_family().any(|f| f.italic == italic);
+        let weights = of_family().filter(|f| !slanted || f.italic == italic).map(|f| f.weight);
+        // Light text rather gets a lighter font, bold text a bolder one, and 400 and 500 each
+        // other's.
+        let distance = |have: u16| match wanted {
+            _ if have == wanted => (0, 0),
+            400 | 500 if matches!(have, 400 | 500) => (1, 0),
+            0..=500 if have < wanted => (2, wanted - have),
+            0..=500 => (3, have - wanted),
+            _ if have > wanted => (2, have - wanted),
+            _ => (3, wanted - have),
+        };
+        weights.min_by_key(|have| distance(*have)).unwrap_or(wanted)
     }
 
     pub fn face(&self, style: &Style) -> Rc<Face> {
@@ -239,9 +253,10 @@ impl<'a> Faces<'a> {
             return face.clone();
         }
         let families = self.library.families(&style.font_family);
+        let weight = self.weight(&style.font_family, style.font_weight, style.italic);
         let variant = FontVariant::new(
             if style.italic { FontStyle::Italic } else { FontStyle::Normal },
-            FontWeight::from_number(style.font_weight),
+            FontWeight::from_number(weight),
             FontStretch::NORMAL,
         );
         let book = self.library.store.book();
@@ -261,6 +276,7 @@ impl<'a> Faces<'a> {
             line_gap: hhea.line_gap.max(0) as f32 / upem,
             x_height: main.metrics().x_height.get() as f32,
             families,
+            weight,
             instances,
             widths: RefCell::default(),
         });
@@ -286,6 +302,17 @@ mod tests {
             assert_eq!(error.to_string(), format!("no fonts in {dir}"));
         }
         assert!(FontLibrary::new(&[], false).is_ok());
+    }
+
+    #[test]
+    fn only_declared_weights_are_used() {
+        let library = FontLibrary::new(&[], false).unwrap();
+        let face = |weight, italic| FontFace { family: "open_sans".into(), weight, italic };
+        let faces = Faces::new(&library, vec![face(400, false), face(700, false), face(400, true)]);
+        let weight = |wanted, italic| faces.weight(&["Open_Sans".into(), "Lato".into()], wanted, italic);
+        assert_eq!([300, 400, 500, 600, 900].map(|w| weight(w, false)), [400, 400, 400, 700, 700]);
+        assert_eq!(weight(700, true), 400);
+        assert_eq!(faces.weight(&["Lato".into()], 600, false), 600);
     }
 
     #[test]

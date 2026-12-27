@@ -16,7 +16,12 @@ impl Emitter<'_> {
             .iter()
             .map(|r| r.cells.iter().map(|c| (c.colspan, c.rowspan)).collect())
             .collect();
-        let (mut placed, mut joined) = place(&spans);
+        let mut ends = vec![spans.len(); spans.len()];
+        for (r, pair) in table.rows.windows(2).enumerate().rev() {
+            let same = Rc::ptr_eq(&pair[0].group, &pair[1].group);
+            ends[r] = if same { ends[r + 1] } else { r + 1 };
+        }
+        let (mut placed, mut joined) = place(&spans, &ends);
         let ncols = joined.len();
         // Where the cells are drawn, and not the order they come in.
         if s.rtl {
@@ -154,14 +159,15 @@ impl Emitter<'_> {
         height: Option<f32>,
     ) -> String {
         let s = node.style.clone();
-        let mut out = String::new();
+        let (mut above, mut below) = (String::new(), String::new());
         for caption in &table.captions {
+            let out = if caption.style.caption_below { &mut below } else { &mut above };
             out.extend(self.boxed(caption, 0.0, width, width, true));
             out.push('\n');
         }
         let grid = self.grid(node, table);
         if grid.cells.is_empty() {
-            return out;
+            return above + &below;
         }
         let widths = grid.widths(width, s.rtl);
         let heights = RowHeights::new(table, &grid, height);
@@ -183,8 +189,8 @@ impl Emitter<'_> {
         // the generated code gives a value.
         let mut breakable = vec!["false".to_string(); table.rows.len()];
         for cell in cells.iter().filter(|c| c.high && c.row >= repeat) {
-            for row in cell.row..cell.row + cell.rowspan {
-                breakable[row] = format!("high{row}");
+            for (row, breakable) in breakable.iter_mut().enumerate().skip(cell.row).take(cell.rowspan) {
+                *breakable = format!("high{row}");
             }
         }
         for cell in cells.iter().filter(|c| c.breaks) {
@@ -222,7 +228,7 @@ impl Emitter<'_> {
                 _ if cell.rowspan > 1 => (&mut rows, "true"),
                 row => (&mut rows, breakable[row].as_str()),
             };
-            let _ = write!(out, "grid.cell({}, breakable: {breakable}, {body}),\n", cell.args);
+            let _ = writeln!(out, "grid.cell({}, breakable: {breakable}, {body}),", cell.args);
         }
         if !header.is_empty() {
             if !before.is_empty() || rows.contains("(room, ") {
@@ -253,7 +259,7 @@ impl Emitter<'_> {
                 "pad(top: {top}, right: {right}, bottom: {bottom}, left: {left}, {{\n{code}}})\n"
             );
         }
-        out + &code
+        above + &code + &below
     }
 
     /// One cell of a table that is `width` wide.
@@ -316,7 +322,9 @@ impl Emitter<'_> {
         if let Some(stroke) = self.stroke(borders, &cs, !grid.borders.is_empty()) {
             let _ = write!(args, ", stroke: {stroke}");
         }
+        let breaks = cell.node.has_page_break();
         match cs.valign {
+            _ if breaks => {} // it starts at the top of both pages
             VAlign::Middle => args.push_str(", align: horizon + left"),
             VAlign::Bottom => args.push_str(", align: bottom + left"),
             _ => {}
@@ -329,7 +337,7 @@ impl Emitter<'_> {
             around,
             inner,
             high: self.rough_height(&cell.node, outer) > self.page_height / 4.0,
-            breaks: cell.node.has_page_break(),
+            breaks,
         }
     }
 

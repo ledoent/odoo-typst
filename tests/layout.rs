@@ -1,123 +1,10 @@
-//! Renders small documents and checks where things end up on the page.
-//!
-//! Only Typst's embedded fonts are used, so results do not depend on the machine.
+//! Where things end up on the page.
 
+mod common;
+
+use common::*;
 use odoo_typst::fonts::FontLibrary;
-use odoo_typst::renderer::{Layout, Renderer};
-use odoo_typst::types::{Document, PaperFormat, RenderRequest};
-use typst::layout::{Frame, FrameItem, Point};
-
-/// One CSS pixel is 0.75pt, on a page 400 by 400 pixels with no margins.
-fn paper() -> PaperFormat {
-    PaperFormat {
-        format: "custom".into(),
-        page_width: 400.0 / 96.0 * 25.4 + 1e-6,
-        page_height: 400.0 / 96.0 * 25.4,
-        margin_top: 0.0,
-        margin_bottom: 0.0,
-        margin_left: 0.0,
-        margin_right: 0.0,
-        header_spacing: 0.0,
-        dpi: 96.0,
-        disable_shrinking: true,
-        ..PaperFormat::default()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Text {
-    page: usize,
-    /// Left end and baseline, in CSS pixels.
-    x: f64,
-    y: f64,
-    right: f64,
-    text: String,
-}
-
-#[derive(Default)]
-struct Output {
-    texts: Vec<Text>,
-    /// (page, x, y, width, height)
-    images: Vec<(usize, f64, f64, f64, f64)>,
-    /// The same for lines and boxes.
-    shapes: Vec<(usize, f64, f64, f64, f64)>,
-    pages: usize,
-    warnings: Vec<String>,
-}
-
-impl Output {
-    fn find(&self, text: &str) -> &Text {
-        self.texts
-            .iter()
-            .find(|t| t.text.contains(text))
-            .unwrap_or_else(|| panic!("{text:?} not in {:#?}", self.texts))
-    }
-    fn all(&self) -> String {
-        self.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("|")
-    }
-}
-
-fn walk(frame: &Frame, at: Point, page: usize, out: &mut Output) {
-    let px = |pt: typst::layout::Abs| pt.to_pt() / 0.75;
-    for (offset, item) in frame.items() {
-        let p = at + *offset;
-        match item {
-            FrameItem::Group(group) => {
-                let shift = Point::new(group.transform.tx, group.transform.ty);
-                walk(&group.frame, p + shift, page, out);
-            }
-            FrameItem::Text(t) => out.texts.push(Text {
-                page,
-                x: px(p.x),
-                y: px(p.y),
-                right: px(p.x + t.width()),
-                text: t.text.to_string(),
-            }),
-            FrameItem::Image(_, size, _) => {
-                out.images.push((page, px(p.x), px(p.y), px(size.x), px(size.y)));
-            }
-            FrameItem::Shape(shape, _) => {
-                let size = shape.geometry.bbox(None).size();
-                out.shapes.push((page, px(p.x), px(p.y), px(size.x), px(size.y)));
-            }
-            _ => {}
-        }
-    }
-}
-
-const BASE: &str = "*{box-sizing:border-box} body{margin:0;line-height:20px}";
-const LINKS: &str = "<link rel='stylesheet' href='/base.css'><link rel='stylesheet' href='/test.css'>";
-
-fn request(bodies: &[&str], css: &str) -> RenderRequest {
-    RenderRequest {
-        documents: bodies
-            .iter()
-            .map(|b| Document { body: format!("{LINKS}{b}"), header: None, footer: None })
-            .collect(),
-        stylesheets: [("/base.css", BASE), ("/test.css", css)]
-            .map(|(address, css)| (address.to_string(), css.to_string()))
-            .into(),
-        paperformat: paper(),
-    }
-}
-
-fn run(req: &RenderRequest) -> Output {
-    let renderer = Renderer::new(FontLibrary::from_files(&[]));
-    let Layout { document, warnings, .. } = renderer.layout(req).unwrap_or_else(|e| panic!("{e:#}"));
-    let mut out = Output { pages: document.pages().len(), warnings, ..Output::default() };
-    for (n, page) in document.pages().iter().enumerate() {
-        walk(&page.frame, Point::zero(), n + 1, &mut out);
-    }
-    out
-}
-
-fn render(body: &str, css: &str) -> Output {
-    run(&request(&[body], css))
-}
-
-fn close(a: f64, b: f64) -> bool {
-    (a - b).abs() < 0.6
-}
+use odoo_typst::renderer::Renderer;
 
 #[test]
 fn text_is_never_read_as_typst() {
@@ -350,7 +237,7 @@ fn page_numbers_restart_for_each_record() {
     {
         assert!(page(n).contains(head) && page(n).contains(foot), "page {n}: {}", page(n));
     }
-    let renderer = Renderer::new(FontLibrary::from_files(&[]));
+    let renderer = Renderer::new(FontLibrary::new(&[], false).unwrap());
     let rendered = renderer.render(&req).unwrap();
     assert_eq!(rendered.pages, [2, 1]);
     assert!(rendered.pdf.starts_with(b"%PDF-"));
@@ -425,7 +312,7 @@ fn lists_have_markers() {
 
 #[test]
 fn bad_requests_are_errors() {
-    let renderer = Renderer::new(FontLibrary::from_files(&[]));
+    let renderer = Renderer::new(FontLibrary::new(&[], false).unwrap());
     assert!(renderer.layout(&request(&[], "")).is_err());
     let mut req = request(&["<p>x</p>"], "");
     req.paperformat.format = "A99".into();

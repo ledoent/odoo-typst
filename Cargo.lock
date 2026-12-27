@@ -1640,6 +1640,7 @@ dependencies = [
  "comemo",
  "csscolorparser",
  "cssparser",
+ "ego-tree",
  "flate2",
  "http-body-util",
  "libc",

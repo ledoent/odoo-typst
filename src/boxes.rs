@@ -6,13 +6,14 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine as _;
+use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node};
 use typst::foundations::Bytes;
 use typst::visualize::{ExchangeFormat, RasterFormat, RasterImage, SvgImage};
 
 use crate::breaks;
 use crate::css::{Cascade, Pseudo, Stylesheet};
-use crate::style::{content_text, Display, Float, Len, Marker, Style, Transform};
+use crate::style::{content_text, Color, Display, Float, Len, Marker, Style, Transform};
 
 static UA_SHEET: LazyLock<Arc<Stylesheet>> =
     LazyLock::new(|| Arc::new(Stylesheet::parse(include_str!("ua.css"))));
@@ -75,6 +76,7 @@ pub struct ImageBox {
     /// Set instead of a path when there is no usable picture. The old engine then
     /// draws an empty frame as large as this text.
     pub alt: Option<String>,
+    pub href: Option<Rc<str>>,
 }
 
 #[derive(Default)]
@@ -104,7 +106,7 @@ pub struct Assets {
     pub files: Vec<(String, Bytes)>,
 }
 
-/// Things in the source this renderer left out. Reported, never silent.
+/// Things in the source this renderer left out.
 #[derive(Default)]
 pub struct Warnings(pub BTreeSet<String>);
 
@@ -114,9 +116,27 @@ impl Warnings {
     }
 }
 
+/// How deep elements may be in each other. What is deeper is printed as plain text: every
+/// level takes room on the stack, here and in Typst.
+const MAX_DEPTH: usize = 200;
+
+/// How deep floats may be in each other: each level takes Typst twice as long.
+const MAX_FLOATS: usize = 5;
+
+/// Typst refuses the whole document over a longer address.
+const MAX_ADDRESS: usize = 8000;
+
 pub struct Builder<'a> {
     cascade: Cascade,
     root_font: f32,
+    /// Fill in page numbers, as Odoo's script does in headers and footers.
+    numbers: bool,
+    /// How deep the current element is, how many of those around it are boxes, and how
+    /// many are floats.
+    depth: usize,
+    boxes: usize,
+    floats: usize,
+    max_boxes: usize,
     assets: &'a mut Assets,
     warnings: &'a mut Warnings,
 }
@@ -127,9 +147,27 @@ struct Flow {
     inline: Vec<Item>,
 }
 
-/// Build the box tree of one HTML document. `sheet` finds a linked stylesheet.
+impl Flow {
+    fn push(&mut self, node: BoxNode, parent: &Rc<Style>) {
+        if node.style.display.is_inline_level() {
+            return self.inline.push(Item::Atomic(Box::new(node)));
+        }
+        // A float inside a paragraph starts at the line it is on; putting it before the text
+        // keeps the paragraph in one piece.
+        if !node.style.out_of_flow() {
+            flush(self, parent);
+        }
+        self.blocks.push(node);
+    }
+}
+
+/// Build the box tree of one HTML document. `sheet` finds a linked stylesheet, `numbers` says
+/// whether to fill in page numbers. Where more than `max_boxes` are in each other, the inner
+/// ones are left out, and their text is not.
 pub fn build(
     html: &str,
+    numbers: bool,
+    max_boxes: usize,
     sheet: &dyn Fn(&str) -> Option<Arc<Stylesheet>>,
     assets: &mut Assets,
     warnings: &mut Warnings,
@@ -146,7 +184,18 @@ pub fn build(
             },
         }
     }
-    let mut builder = Builder { cascade: Cascade::new(all), root_font: 16.0, assets, warnings };
+    let cascade = Cascade::new(all);
+    let mut builder = Builder {
+        cascade,
+        root_font: 16.0,
+        numbers,
+        depth: 0,
+        boxes: 0,
+        floats: 0,
+        max_boxes,
+        assets,
+        warnings,
+    };
     let root = doc.root_element();
     let style = Rc::new(builder.style(root, &Style::default(), Pseudo::None));
     builder.root_font = style.font_size;
@@ -175,37 +224,57 @@ impl Builder<'_> {
     }
 
     /// The box of an element, whatever its outer display type.
-    fn node(&mut self, el: ElementRef, mut style: Rc<Style>, href: &Option<Rc<str>>) -> BoxNode {
-        if style.clip && matches!(el.value().name(), "html" | "body") {
-            // `overflow` here is about the window, not about the box.
-            Rc::make_mut(&mut style).clip = false;
-        }
-        if let Some(image) = self.image(el) {
+    fn node(&mut self, el: ElementRef, style: Rc<Style>, href: &Option<Rc<str>>) -> BoxNode {
+        if let Some(mut image) = self.image(el) {
+            if let Kind::Image(image) = &mut image {
+                image.href = href.clone();
+            }
             return new_node(style, image);
         }
+        let is_box = !style.is_transparent() || !matches!(style.display, Display::Block);
+        let is_float = style.float != Float::None;
+        if is_box && self.boxes >= self.max_boxes || is_float && self.floats >= MAX_FLOATS {
+            self.warnings.add("boxes nested too deeply, the inner ones are left out");
+            let plain = Rc::new(Style { display: Display::Block, ..style.inherit() });
+            return new_node(plain.clone(), self.flowed(el, &plain, href));
+        }
+        self.boxes += usize::from(is_box);
+        self.floats += usize::from(is_float);
         let kind = match style.display {
             Display::Flex | Display::InlineFlex => Kind::Flex(self.flex_items(el, &style, href)),
             Display::Table | Display::InlineTable => Kind::Table(self.table(el, &style, href)),
-            _ => {
-                let mut flow = Flow::default();
-                self.children(el, &style, &mut flow, href);
-                flush(&mut flow, &style);
-                Kind::Flow(flow.blocks)
-            }
+            _ => self.flowed(el, &style, href),
         };
+        self.boxes -= usize::from(is_box);
+        self.floats -= usize::from(is_float);
         let marker = (style.display == Display::ListItem).then(|| list_marker(el, &style)).flatten();
         BoxNode { style, kind, marker, intrinsic: MemCell::new(None) }
     }
 
+    fn flowed(&mut self, el: ElementRef, style: &Rc<Style>, href: &Option<Rc<str>>) -> Kind {
+        let mut flow = Flow::default();
+        self.children(el, style, &mut flow, href);
+        flush(&mut flow, style);
+        Kind::Flow(flow.blocks)
+    }
+
     fn children(&mut self, el: ElementRef, style: &Rc<Style>, flow: &mut Flow, href: &Option<Rc<str>>) {
+        if self.numbers {
+            let has_class = |name| el.value().classes().any(|c| c == name);
+            let total = has_class("topage");
+            if total || has_class("page") {
+                return flow.inline.push(Item::Page { style: style.clone(), total });
+            }
+        }
+        if self.depth >= MAX_DEPTH {
+            self.warnings.add("elements nested too deeply, printed as plain text");
+            return flow.inline.push(text_item(el.text().collect(), style, href));
+        }
+        self.depth += 1;
         self.generated(el, style, Pseudo::Before, flow);
         for child in el.children() {
             match child.value() {
-                Node::Text(text) => flow.inline.push(Item::Text {
-                    text: text.to_string(),
-                    style: style.clone(),
-                    href: href.clone(),
-                }),
+                Node::Text(text) => flow.inline.push(text_item(text.to_string(), style, href)),
                 Node::Element(_) => {
                     let child = ElementRef::wrap(child).expect("checked to be an element");
                     self.element(child, style, flow, href);
@@ -214,30 +283,32 @@ impl Builder<'_> {
             }
         }
         self.generated(el, style, Pseudo::After, flow);
+        self.depth -= 1;
     }
 
-    /// `::before` / `::after`: text and icons. Of the empty ones only those that clear
-    /// floats count, as in Bootstrap's `clearfix`; the rest draw decorations.
+    /// `::before` / `::after`: text, icons, and boxes such as those of a checklist.
     fn generated(&mut self, el: ElementRef, parent: &Rc<Style>, pseudo: Pseudo, flow: &mut Flow) {
-        let style = self.style(el, parent, pseudo);
-        if style.display == Display::None {
+        let mut style = self.style(el, parent, pseudo);
+        let text = style.content.as_ref().and_then(|v| content_text(v, |name| el.attr(name)));
+        let Some(text) = text.filter(|_| style.display != Display::None) else {
+            return;
+        };
+        let in_line = style.display == Display::Inline;
+        if in_line && !style.has_box() {
+            if !text.is_empty() {
+                flow.inline.push(text_item(text, &Rc::new(style), &None));
+            }
             return;
         }
-        let text = style.content.as_ref().and_then(|v| content_text(v, |name| el.attr(name)));
-        match text {
-            Some(text) if !text.is_empty() => {
-                flow.inline.push(Item::Text { text, style: Rc::new(style), href: None });
-            }
-            Some(_) if style.clear && !style.display.is_inline_level() => {
-                flush(flow, parent);
-                flow.blocks.push(new_node(Rc::new(style), Kind::Flow(Vec::new())));
-            }
-            _ => {}
-        }
+        style.mark = Color::NONE;
+        let style = Rc::new(style);
+        let mut inside = Flow { blocks: Vec::new(), inline: vec![text_item(text, &style, &None)] };
+        flush(&mut inside, &style);
+        flow.push(new_node(style, Kind::Flow(inside.blocks)), parent);
     }
 
     fn element(&mut self, el: ElementRef, parent: &Rc<Style>, flow: &mut Flow, href: &Option<Rc<str>>) {
-        let style = Rc::new(self.style(el, parent, Pseudo::None));
+        let mut style = Rc::new(self.style(el, parent, Pseudo::None));
         if style.display == Display::None {
             return;
         }
@@ -249,96 +320,72 @@ impl Builder<'_> {
             | "embed" => return self.warnings.add(format!("<{tag}> is not supported")),
             _ => {}
         }
-        let has_class = |name| el.value().classes().any(|c| c == name);
-        if tag == "span" && (has_class("page") || has_class("topage")) {
-            return flow.inline.push(Item::Page { style, total: has_class("topage") });
-        }
         let own_href = (tag == "a")
             .then(|| el.attr("href"))
             .flatten()
             .filter(|h| h.starts_with("http") || h.starts_with("mailto:") || h.starts_with("tel:"))
+            .filter(|h| h.len() <= MAX_ADDRESS)
             .map(Rc::from);
         let href = if own_href.is_some() { &own_href } else { href };
 
-        match style.display {
-            Display::Inline if tag != "img" && tag != "svg" => {
-                let has_box = style.background.visible() || style.border.iter().any(|b| b.used() > 0.0);
-                if has_box {
-                    let node = self.node(el, style, href);
-                    return flow.inline.push(Item::Atomic(Box::new(node)));
-                }
-                let edge = |i: usize| {
-                    let margin = style.margin[i].and_then(Len::fixed);
-                    margin.unwrap_or(0.0) + style.padding[i].fixed().unwrap_or(0.0)
-                };
-                // Latin words go from left to right in any text.
-                let turned = style.rtl && right_to_left(el) != Some(false);
-                let (first, last) = if turned { (edge(1), edge(3)) } else { (edge(3), edge(1)) };
-                if first != 0.0 {
-                    flow.inline.push(Item::Space(first));
-                }
-                self.children(el, &style, flow, href);
-                if last != 0.0 {
-                    flow.inline.push(Item::Space(last));
-                }
-            }
-            d if d.is_inline_level() => {
-                let node = self.node(el, style, href);
-                flow.inline.push(Item::Atomic(Box::new(node)));
-            }
-            _ => {
-                let out_of_flow = style.out_of_flow();
-                let node = self.node(el, style, href);
-                if !out_of_flow {
-                    flush(flow, parent);
-                }
-                // A float inside a paragraph starts at the line it is on; putting
-                // it before the text keeps the paragraph in one piece.
-                flow.blocks.push(node);
-            }
+        if style.display != Display::Inline || matches!(tag, "img" | "svg") {
+            let node = self.node(el, style, href);
+            return flow.push(node, parent);
+        }
+        if style.has_box() && is_short(el) {
+            Rc::make_mut(&mut style).mark = Color::NONE; // the box has the background
+            let node = self.node(el, style, href);
+            return flow.inline.push(Item::Atomic(Box::new(node)));
+        }
+        let edge = |i: usize| {
+            let margin = style.margin[i].and_then(Len::fixed);
+            margin.unwrap_or(0.0) + style.padding[i].fixed().unwrap_or(0.0)
+        };
+        // Latin words go from left to right in any text.
+        let turned = style.rtl && right_to_left(el) != Some(false);
+        let (first, last) = if turned { (edge(1), edge(3)) } else { (edge(3), edge(1)) };
+        if first != 0.0 {
+            flow.inline.push(Item::Space(first));
+        }
+        self.children(el, &style, flow, href);
+        if last != 0.0 {
+            flow.inline.push(Item::Space(last));
         }
     }
 
     fn flex_items(&mut self, el: ElementRef, style: &Rc<Style>, href: &Option<Rc<str>>) -> Vec<BoxNode> {
-        let mut items = Vec::new();
+        let mut flow = Flow::default();
+        self.generated(el, style, Pseudo::Before, &mut flow);
+        flush(&mut flow, style);
         for child in el.children() {
-            let mut flow = Flow::default();
             match child.value() {
-                Node::Text(text) => {
-                    flow.inline.push(Item::Text {
-                        text: text.to_string(),
-                        style: style.clone(),
-                        href: href.clone(),
-                    });
-                }
+                Node::Text(text) => flow.inline.push(text_item(text.to_string(), style, href)),
                 Node::Element(_) => {
                     let child = ElementRef::wrap(child).expect("checked to be an element");
                     let mut child_style = self.style(child, style, Pseudo::None);
-                    let page_number = child.value().classes().any(|c| c == "page" || c == "topage");
-                    match child_style.display {
-                        Display::None => continue,
-                        _ if child.value().name() == "br" || page_number => {
-                            self.element(child, style, &mut flow, href)
-                        }
-                        d => {
-                            // Flex items are block-level, and `float` has no effect.
-                            child_style.float = Float::None;
-                            child_style.display = match d {
-                                Display::InlineFlex => Display::Flex,
-                                Display::InlineTable => Display::Table,
-                                Display::Inline | Display::InlineBlock => Display::Block,
-                                d => d,
-                            };
-                            items.push(self.node(child, Rc::new(child_style), href));
-                            continue;
-                        }
+                    if child_style.display == Display::None {
+                        continue;
+                    }
+                    if child.value().name() == "br" {
+                        self.element(child, style, &mut flow, href);
+                    } else {
+                        // Flex items are block-level, and `float` has no effect.
+                        child_style.float = Float::None;
+                        child_style.display = child_style.display.blockified();
+                        child_style.mark = Color::NONE;
+                        let item = self.node(child, Rc::new(child_style), href);
+                        flush(&mut flow, style);
+                        flow.blocks.push(item);
+                        continue;
                     }
                 }
                 _ => continue,
             }
             flush(&mut flow, style);
-            items.append(&mut flow.blocks);
         }
+        self.generated(el, style, Pseudo::After, &mut flow);
+        flush(&mut flow, style);
+        let mut items = flow.blocks;
         if style.box_reverse != (style.rtl && !style.box_vertical) {
             items.reverse();
         }
@@ -347,77 +394,85 @@ impl Builder<'_> {
 
     fn table(&mut self, el: ElementRef, style: &Rc<Style>, href: &Option<Rc<str>>) -> Table {
         let mut table = Table::default();
-        let (mut head, mut body, mut foot) = (Vec::new(), Vec::new(), Vec::new());
+        // Only the first header goes to the top, and the first footer to the bottom.
+        let (mut head, mut body, mut foot) = (None, Vec::new(), None);
         // `display: table` on something else than a <table>: whatever is not a row
         // sits in a row and a cell of its own, as the total of a sale order does.
         let mut loose = Loose::default();
-        for child in el.child_elements() {
-            let child_style = Rc::new(self.style(child, style, Pseudo::None));
+        for child in el.children() {
+            let Some((child, child_style)) = self.table_part(child, style, &mut loose, href) else {
+                continue;
+            };
+            body.extend(loose.row(style));
             match child_style.display {
-                Display::Cell => {
-                    let cell = self.cell(child, child_style, href);
-                    loose.push(cell, style);
-                    continue;
+                Display::HeaderGroup if head.is_none() => {
+                    head = Some(self.rows(child, &child_style, href))
                 }
-                Display::HeaderGroup => self.rows(child, &child_style, &mut head, href),
-                Display::FooterGroup => self.rows(child, &child_style, &mut foot, href),
-                Display::RowGroup => self.rows(child, &child_style, &mut body, href),
-                Display::Row => {
-                    let row = self.row(child, child_style, style, href);
-                    body.push(row);
+                Display::FooterGroup if foot.is_none() => {
+                    foot = Some(self.rows(child, &child_style, href))
                 }
-                Display::ColGroup | Display::Col => {
-                    let is_group = child_style.display == Display::ColGroup;
-                    let cols: Vec<_> =
-                        if is_group { child.child_elements().collect() } else { vec![child] };
-                    for col in cols {
-                        let span = col.attr("span").and_then(leading_number).unwrap_or(1);
+                Display::Row => body.push(self.row(child, child_style, style, href)),
+                Display::Caption => table.captions.push(self.node(child, child_style, href)),
+                Display::Col => add_columns(&mut table, child, child_style),
+                Display::ColGroup if child.child_elements().next().is_none() => {
+                    add_columns(&mut table, child, child_style)
+                }
+                Display::ColGroup => {
+                    for col in child.child_elements() {
                         let col_style = Rc::new(self.style(col, style, Pseudo::None));
-                        for _ in 0..usize::clamp(span, 1, 100) {
-                            table.col_styles.push(col_style.clone());
-                        }
+                        add_columns(&mut table, col, col_style);
                     }
                 }
-                Display::Caption => table.captions.push(self.node(child, child_style, href)),
-                Display::None => {}
-                _ => {
-                    self.element(child, style, &mut loose.flow, href);
-                    continue;
-                }
+                _ => body.extend(self.rows(child, &child_style, href)),
             }
-            body.extend(loose.row(style));
         }
         body.extend(loose.row(style));
+        let head = head.unwrap_or_default();
         table.header_rows = head.len();
-        table.rows = head.into_iter().chain(body).chain(foot).collect();
+        table.rows = head.into_iter().chain(body).chain(foot.unwrap_or_default()).collect();
         table
     }
 
-    fn rows(
+    /// Take in a child of a table, a row group or a row that is a cell, or that has to go in
+    /// one of its own. Hands back the parts of a table, with their style.
+    fn table_part<'e>(
         &mut self,
-        group: ElementRef,
-        group_style: &Rc<Style>,
-        out: &mut Vec<Row>,
+        child: NodeRef<'e, Node>,
+        parent: &Rc<Style>,
+        loose: &mut Loose,
         href: &Option<Rc<str>>,
-    ) {
-        let mut loose = Loose::default();
-        for el in group.child_elements() {
-            let style = Rc::new(self.style(el, group_style, Pseudo::None));
-            match style.display {
-                Display::None => {}
-                Display::Cell => {
-                    let cell = self.cell(el, style, href);
-                    loose.push(cell, group_style);
+    ) -> Option<(ElementRef<'e>, Rc<Style>)> {
+        if let Node::Text(text) = child.value() {
+            loose.flow.inline.push(text_item(text.to_string(), parent, href));
+        }
+        let el = ElementRef::wrap(child)?;
+        let style = Rc::new(self.style(el, parent, Pseudo::None));
+        match style.display {
+            Display::None => return None,
+            Display::Cell => {
+                let cell = self.cell(el, style, href);
+                loose.push(cell, parent);
+            }
+            d if d.is_table_part() => return Some((el, style)),
+            _ => self.element(el, parent, &mut loose.flow, href),
+        }
+        None
+    }
+
+    fn rows(&mut self, group: ElementRef, group_style: &Rc<Style>, href: &Option<Rc<str>>) -> Vec<Row> {
+        let (mut rows, mut loose) = (Vec::new(), Loose::default());
+        for child in group.children() {
+            match self.table_part(child, group_style, &mut loose, href) {
+                Some((el, style)) if style.display == Display::Row => {
+                    rows.extend(loose.row(group_style));
+                    rows.push(self.row(el, style, group_style, href));
                 }
-                Display::Row => {
-                    out.extend(loose.row(group_style));
-                    let row = self.row(el, style, group_style, href);
-                    out.push(row);
-                }
-                _ => self.element(el, group_style, &mut loose.flow, href),
+                Some((el, _)) => self.element(el, group_style, &mut loose.flow, href),
+                None => {}
             }
         }
-        out.extend(loose.row(group_style));
+        rows.extend(loose.row(group_style));
+        rows
     }
 
     fn row(
@@ -428,17 +483,13 @@ impl Builder<'_> {
         href: &Option<Rc<str>>,
     ) -> Row {
         let mut loose = Loose::default();
-        for child in el.child_elements() {
-            let cell_style = Rc::new(self.style(child, &style, Pseudo::None));
-            match cell_style.display {
-                Display::None => {}
-                Display::Cell => {
-                    let cell = self.cell(child, cell_style, href);
-                    loose.push(cell, &style);
-                }
-                _ => self.element(child, &style, &mut loose.flow, href),
+        self.generated(el, &style, Pseudo::Before, &mut loose.flow);
+        for child in el.children() {
+            if let Some((part, _)) = self.table_part(child, &style, &mut loose, href) {
+                self.element(part, &style, &mut loose.flow, href);
             }
         }
+        self.generated(el, &style, Pseudo::After, &mut loose.flow);
         let cells = loose.cells(&style);
         Row { style, group: group.clone(), cells }
     }
@@ -455,6 +506,11 @@ impl Builder<'_> {
                 let mut svg = el.html();
                 if !svg.contains("xmlns=") {
                     svg = svg.replacen("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"", 1);
+                }
+                // HTML knows this name and this prefix by itself, XML does not.
+                svg = svg.replace("&nbsp;", "\u{a0}");
+                if svg.contains("xlink:") && !svg.contains("xmlns:xlink") {
+                    svg = svg.replacen("<svg", "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"", 1);
                 }
                 (svg.into_bytes(), true)
             }
@@ -509,7 +565,7 @@ impl Builder<'_> {
                 path
             }
         };
-        Some(Kind::Image(ImageBox { path, natural, stretch, alt: None }))
+        Some(Kind::Image(ImageBox { path, natural, stretch, alt: None, href: None }))
     }
 
     fn broken_image(&mut self, el: ElementRef) -> Kind {
@@ -527,7 +583,24 @@ fn missing_image(el: ElementRef) -> Kind {
         return Kind::Flow(Vec::new());
     }
     let alt = Some(alt.split_whitespace().collect::<Vec<_>>().join(" "));
-    Kind::Image(ImageBox { path: String::new(), natural: (0.0, 0.0), stretch: false, alt })
+    Kind::Image(ImageBox { path: String::new(), natural: (0.0, 0.0), stretch: false, alt, href: None })
+}
+
+fn text_item(text: String, style: &Rc<Style>, href: &Option<Rc<str>>) -> Item {
+    Item::Text { text, style: style.clone(), href: href.clone() }
+}
+
+/// The columns a `<col>` or an empty `<colgroup>` stands for.
+fn add_columns(table: &mut Table, el: ElementRef, style: Rc<Style>) {
+    let span = el.attr("span").and_then(leading_number).unwrap_or(1).clamp(1, 100);
+    table.col_styles.extend(std::iter::repeat_n(style, span));
+}
+
+/// Whether an element in a line is drawn as one box, border and all. A longer one has to go
+/// on on the next line, and has a background only.
+fn is_short(el: ElementRef) -> bool {
+    let has_break = || el.descendent_elements().any(|e| e.value().name() == "br");
+    el.text().map(str::len).sum::<usize>() <= 60 && !has_break()
 }
 
 /// Read a number the way the old engine does: `100%` is 100.
@@ -611,14 +684,16 @@ fn collapse(items: Vec<Item>) -> Vec<Item> {
 
     let mut out: Vec<Item> = Vec::new();
     let mut after_space = true;
+    let mut before = ' ';
     for item in items {
         match item {
             Item::Text { text, style, href } => {
                 let ws = style.white_space;
                 let mut piece = String::new();
-                let push = |out: &mut Vec<Item>, piece: &mut String| {
-                    if !piece.is_empty() {
-                        let text = transform(&std::mem::take(piece), style.transform);
+                let mut push = |out: &mut Vec<Item>, piece: &mut String| {
+                    if let Some(last) = piece.chars().last() {
+                        let text = transform(&std::mem::take(piece), style.transform, before);
+                        before = last;
                         out.push(Item::Text { text, style: style.clone(), href: href.clone() });
                     }
                 };
@@ -686,25 +761,22 @@ fn collapse(items: Vec<Item>) -> Vec<Item> {
     lines
 }
 
-fn transform(text: &str, transform: Transform) -> String {
+/// Apply `text-transform`. `before` is the character in front of the text.
+fn transform(text: &str, transform: Transform, mut before: char) -> String {
     match transform {
         Transform::None => text.to_string(),
         Transform::Upper => text.to_uppercase(),
         Transform::Lower => text.to_lowercase(),
-        Transform::Capitalize => {
-            let mut at_start = true;
-            text.chars()
-                .flat_map(|c| {
-                    let upper = at_start && c.is_alphabetic();
-                    at_start = c.is_whitespace();
-                    if upper {
-                        c.to_uppercase().collect::<Vec<_>>()
-                    } else {
-                        vec![c]
-                    }
-                })
-                .collect()
-        }
+        Transform::Capitalize => text.chars().fold(String::new(), |mut out, c| {
+            let starts = !before.is_alphanumeric() && !matches!(before, '\'' | '’');
+            before = c;
+            if starts {
+                out.extend(c.to_uppercase());
+            } else {
+                out.push(c);
+            }
+            out
+        }),
     }
 }
 
@@ -718,7 +790,9 @@ fn attribute_hints(el: ElementRef) -> String {
     use std::fmt::Write;
     let mut css = String::new();
     let tag = el.value().name();
-    if matches!(tag, "img" | "svg" | "table" | "td" | "th" | "col" | "hr") {
+    // `<table border>` has one too.
+    let border = |table: ElementRef| table.attr("border").map_or(0, |v| leading_number(v).unwrap_or(1));
+    if matches!(tag, "img" | "svg" | "table" | "td" | "th" | "col" | "colgroup" | "hr") {
         for name in ["width", "height"] {
             if let Some(v) = el.attr(name).map(str::trim) {
                 let unit = if v.ends_with(|c: char| c.is_ascii_digit()) { "px" } else { "" };
@@ -741,6 +815,7 @@ fn attribute_hints(el: ElementRef) -> String {
                 let _ = write!(css, "float:{side};");
             }
             ("img", _) => {}
+            (_, "center" | "middle") => css.push_str("text-align:-webkit-center;"),
             (_, side) => {
                 let _ = write!(css, "text-align:{side};");
             }
@@ -758,25 +833,40 @@ fn attribute_hints(el: ElementRef) -> String {
         }
         let table = el.ancestors().filter_map(ElementRef::wrap).find(|a| a.value().name() == "table");
         if let Some(table) = table {
-            if let Some(v) = table.attr("cellpadding") {
+            if let Some(v) = table.attr("cellpadding").and_then(leading_number) {
                 let _ = write!(css, "padding:{v}px;");
             }
-            if table.attr("border").is_some_and(|b| b != "0") {
+            if border(table) > 0 {
                 css.push_str("border:1px solid;");
             }
         }
     }
     if tag == "table" {
-        if let Some(v) = el.attr("cellspacing") {
+        if let Some(v) = el.attr("cellspacing").and_then(leading_number) {
             let _ = write!(css, "border-spacing:{v}px;");
         }
-        if let Some(v) = el.attr("border").filter(|b| *b != "0") {
-            let _ = write!(css, "border:{}px solid;", v.parse::<u32>().unwrap_or(1));
+        if border(el) > 0 {
+            let _ = write!(css, "border:{}px solid;", border(el));
         }
+    }
+    if matches!(tag, "ol" | "ul" | "li") {
+        // In CSS, small and capital letters are the same.
+        let style = match el.attr("type").unwrap_or("") {
+            "1" => "decimal",
+            "a" => "lower-alpha",
+            "A" => "upper-alpha",
+            "i" => "lower-roman",
+            "I" => "upper-roman",
+            other => other,
+        };
+        let _ = write!(css, "list-style-type:{style};");
     }
     if tag == "font" {
         if let Some(v) = el.attr("color") {
             let _ = write!(css, "color:{v};");
+        }
+        if let Some(n @ 1..) = el.attr("size").and_then(leading_number) {
+            let _ = write!(css, "font-size:{}px;", [10, 13, 16, 18, 24, 32, 48][n.min(7) - 1]);
         }
     }
     css
@@ -784,32 +874,48 @@ fn attribute_hints(el: ElementRef) -> String {
 
 fn list_marker(el: ElementRef, style: &Style) -> Option<String> {
     let number = || {
-        let is_item = |e: &ElementRef| e.value().name() == "li";
-        let before = el.prev_siblings().filter_map(ElementRef::wrap).filter(is_item).count();
-        let list = el.parent().and_then(ElementRef::wrap);
-        let start = list.and_then(|l| l.attr("start")).and_then(|s| s.parse().ok()).unwrap_or(1);
-        start + before
+        let attr = |el: ElementRef, name| el.attr(name).and_then(|v| v.trim().parse::<i32>().ok());
+        let items = std::iter::once(el).chain(el.prev_siblings().filter_map(ElementRef::wrap));
+        // Back to the last one with a number of its own, or to where the list starts.
+        let mut before = 0;
+        for item in items.filter(|e| e.value().name() == "li") {
+            if let Some(value) = attr(item, "value") {
+                return value.saturating_add(before);
+            }
+            before += 1;
+        }
+        let start = el.parent().and_then(ElementRef::wrap).and_then(|list| attr(list, "start"));
+        start.unwrap_or(1).saturating_add(before - 1)
     };
+    let letters = |first| written(number(), |n| alphabetic(n, first));
     Some(match style.list_marker {
         Marker::None => return None,
         Marker::Disc => "•".into(),
         Marker::Circle => "◦".into(),
         Marker::Square => "▪".into(),
         Marker::Decimal => format!("{}.", number()),
-        Marker::LowerAlpha => format!("{}.", alphabetic(number(), b'a')),
-        Marker::UpperAlpha => format!("{}.", alphabetic(number(), b'A')),
-        Marker::LowerRoman => format!("{}.", roman(number()).to_lowercase()),
-        Marker::UpperRoman => format!("{}.", roman(number())),
+        Marker::LowerAlpha => letters(b'a'),
+        Marker::UpperAlpha => letters(b'A'),
+        Marker::LowerRoman => written(number(), roman).to_lowercase(),
+        Marker::UpperRoman => written(number(), roman),
     })
 }
 
+/// A number in letters. There are none for zero, for less, and for very large numbers.
+fn written(number: i32, letters: impl Fn(usize) -> String) -> String {
+    match number {
+        1..4000 => format!("{}.", letters(number as usize)),
+        _ => format!("{number}."),
+    }
+}
+
 fn alphabetic(mut n: usize, first: u8) -> String {
-    let mut out = Vec::new();
+    let mut out = String::new();
     while n > 0 {
-        out.push((first + ((n - 1) % 26) as u8) as char);
+        out.insert(0, (first + ((n - 1) % 26) as u8) as char);
         n = (n - 1) / 26;
     }
-    out.into_iter().rev().collect()
+    out
 }
 
 fn roman(mut n: usize) -> String {
@@ -881,7 +987,7 @@ mod tests {
         }
         let (mut assets, mut warnings) = (Assets::default(), Warnings::default());
         let mut out = Vec::new();
-        walk(&build(html, &|_| None, &mut assets, &mut warnings), &mut out);
+        walk(&build(html, true, usize::MAX, &|_| None, &mut assets, &mut warnings), &mut out);
         out
     }
 
@@ -908,6 +1014,12 @@ mod tests {
     }
 
     #[test]
+    fn capitals_at_the_start_of_words() {
+        let html = "<p style='text-transform:capitalize'>f<b>oo</b> bar-baz (don't) 1st</p>";
+        assert_eq!(text_of(html), ["Foo Bar-Baz (Don't) 1st"]);
+    }
+
+    #[test]
     fn page_placeholders() {
         let html = "<div>Page <span class='page'></span> / <span class='topage'></span></div>";
         assert_eq!(text_of(html), ["Page # / ##"]);
@@ -923,6 +1035,8 @@ mod tests {
         let (mut assets, mut warnings) = (Assets::default(), Warnings::default());
         build(
             "<img src='/web/image/1'><img src='data:image/png;base64,AAAA'>",
+            false,
+            usize::MAX,
             &|_| None,
             &mut assets,
             &mut warnings,

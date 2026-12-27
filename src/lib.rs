@@ -1,12 +1,14 @@
-pub mod boxes;
-pub mod breaks;
-pub mod css;
-pub mod emit;
+//! Turns the HTML of Odoo's reports into PDF. `README.md` says how.
+
+mod boxes;
+mod breaks;
+mod css;
+mod emit;
 pub mod fonts;
-pub mod odoo;
+mod odoo;
 pub mod renderer;
 pub mod server;
-pub mod style;
-pub mod table;
+mod style;
+mod table;
 pub mod types;
 mod woff;

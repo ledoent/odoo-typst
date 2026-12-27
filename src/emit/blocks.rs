@@ -67,6 +67,8 @@ pub(super) struct Stack {
     pub(super) first_margin: Option<Margin>,
     pub(super) break_next: bool,
     pub(super) band: Option<Band>,
+    /// The next box goes below the floats of the band.
+    pub(super) clears: bool,
 }
 
 pub(super) struct Flowed {
@@ -140,18 +142,21 @@ impl Emitter<'_> {
                 continue;
             }
             if s.float != Float::None {
-                self.float(kid, width, stack);
+                self.float(kid, x, width, stack);
                 continue;
             }
             if s.clear {
-                self.close_band(stack);
+                match &kid.kind {
+                    Kind::Flow(inner) if inner.is_empty() => self.close_band(stack),
+                    _ => stack.clears = stack.band.is_some(),
+                }
             }
             stack.break_next |= s.break_before;
             let margin = |i: usize| s.margin[i].map_or(0.0, |m| m.resolve(width));
             stack.margin.add(margin(0));
 
             let known = matches!(s.height, Some(Len::Pct(_))) && self.parent_height.is_some();
-            if let (Kind::Flow(inner), true) = (&kid.kind, is_transparent(&s) && !known) {
+            if let (Kind::Flow(inner), true) = (&kid.kind, s.is_transparent() && !known) {
                 // Nothing to draw: its children join the parent's stack, which is
                 // also how their margins collapse with everything around them.
                 let (inner_width, offset) = self.block_width(kid, width);
@@ -199,6 +204,14 @@ impl Emitter<'_> {
         };
 
         let mut beside = None;
+        let clears = std::mem::take(&mut stack.clears) && !stack.break_next;
+        if let Some(band) = stack.band.as_mut().filter(|_| clears) {
+            // Its margin does not add to the height of the floats.
+            band.items.push((stack.margin.value(), "false".to_string(), wide_code));
+            stack.margin = bottom;
+            stack.break_next = wide.breaks.1;
+            return self.close_band(stack);
+        }
         if let Some(band) = &stack.band {
             let (left, right) = (band.width(Float::Left), band.width(Float::Right));
             let start = x.max(left);
@@ -245,6 +258,7 @@ impl Emitter<'_> {
         let (x, w) = (self.pt(x), self.pt(width));
         let args = &solid.args;
         let make = match solid.min_height {
+            Some(h) if solid.long => format!("least({}, breakable: true, ", self.pt(h)),
             Some(h) => format!("least({}{}, ", self.pt(h), self.may_break(h)),
             None if solid.whole => "whole(room, ".to_string(),
             None => "at(".to_string(),
@@ -329,13 +343,14 @@ impl Emitter<'_> {
         let mut min_height = s.min_height.and_then(Len::fixed).filter(|h| *h > 0.0);
         let block = !matches!(node.kind, Kind::Table(_) | Kind::Image(_));
         let moved = s.position == Position::Relative || s.translate != (Len::ZERO, Len::ZERO);
-        if block && (fixed_height.is_some() || moved) {
-            solid.long = self.rough_height(node, width) > self.page_height / 2.0;
+        let has_break = node.has_page_break();
+        if block && (fixed_height.is_some() || min_height.is_some() || moved) {
+            solid.long = has_break || self.rough_height(node, width) > self.page_height / 2.0;
         }
         if solid.long && !(s.clip && fixed_height.is_some_and(|h| h <= self.page_height)) {
             // What runs out of a box of a given height ends with the page here, so this one
             // grows with its content.
-            min_height = fixed_height.take().or(min_height);
+            min_height = fixed_height.take().or(min_height).filter(|_| !has_break);
         }
         if s.opacity == 0.0 || !s.visible {
             if fixed_height == Some(0.0) {
@@ -374,7 +389,7 @@ impl Emitter<'_> {
                 body.push_str(&self.flex(kids, &s, inner));
             }
             Kind::Table(table) => {
-                empty = table.rows.is_empty();
+                empty = table.rows.is_empty() && table.captions.is_empty();
                 body.push_str(&self.table(node, table, inner, inner_height));
             }
             Kind::Image(image) => body.push_str(&self.image(image, &s, avail)),
@@ -424,10 +439,13 @@ impl Emitter<'_> {
                 let _ = write!(args, ", stroke: {stroke}");
             }
         }
-        if s.radius > 0.0 {
-            // Half the box is as round as it gets.
-            let radius = s.radius.min(width / 2.0).min(height.map_or(f32::INFINITY, |h| h / 2.0));
-            let _ = write!(args, ", radius: {}", self.pt(radius));
+        // Half the box is as round as it gets.
+        let most = (width / 2.0).min(height.map_or(f32::INFINITY, |h| h / 2.0));
+        let radius = s.radius.map(|r| r.resolve(width).min(most));
+        if radius.iter().any(|r| *r > 0.0) {
+            let names = ["top-left", "top-right", "bottom-right", "bottom-left"];
+            let corners = names.iter().zip(radius).map(|(name, r)| format!("{name}: {}", self.pt(r)));
+            let _ = write!(args, ", radius: ({})", corners.collect::<Vec<_>>().join(", "));
         }
         // A table that runs into its row count would otherwise never fit.
         if let Some(h) = height.filter(|_| block) {
@@ -445,7 +463,7 @@ impl Emitter<'_> {
             solid.shift = (shift != (0.0, 0.0)).then_some(shift);
         }
         solid.translate = Some(s.translate).filter(|t| *t != (Len::ZERO, Len::ZERO));
-        solid.shadow = s.shadow.map(|shadow| (shadow, s.radius, s.opacity));
+        solid.shadow = s.shadow.map(|shadow| (shadow, radius[0], s.opacity));
         // Content taller than a fixed height runs over the edge, and does not push
         // what follows down.
         solid.body = match height {
@@ -534,27 +552,36 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn float(&mut self, node: &BoxNode, avail: f32, stack: &mut Stack) {
+    /// `x` and `avail` say where the box around it is.
+    pub(super) fn float(&mut self, node: &BoxNode, x: f32, avail: f32, stack: &mut Stack) {
         let s = node.style.clone();
-        if s.clear || stack.band.as_ref().is_some_and(|b| !b.items.is_empty()) {
+        let clears = std::mem::take(&mut stack.clears) || s.clear;
+        if clears || stack.band.as_ref().is_some_and(|b| !b.items.is_empty()) {
             self.close_band(stack);
         }
         let margin = |i: usize| s.margin[i].map_or(0.0, |m| m.resolve(avail));
-        let (left, right) = (margin(3), margin(1));
-        let width = self.fit(node, avail, avail - left - right);
+        let width = self.fit(node, avail, avail - margin(3) - margin(1));
         let Some(mut solid) = self.solid(node, width, avail) else {
             return;
         };
         // A float keeps its content's margins to itself.
         let top = margin(0) + std::mem::take(&mut solid.top).value();
         let bottom = margin(2) + std::mem::take(&mut solid.bottom).value();
-        let outer = left + width + right;
-        if let Some(band) = &stack.band {
-            if band.width(Float::Left) + band.width(Float::Right) + outer > stack.width {
-                self.close_band(stack);
-            }
+        // The first one starts at the edge of the box around it, and others next to that.
+        let edge = |stack: &Stack| {
+            let taken = |side| stack.band.as_ref().map_or(0.0, |band| band.width(side));
+            let outside = if s.float == Float::Left { x } else { stack.width - x - avail };
+            ((outside - taken(s.float)).max(0.0), taken(Float::Left) + taken(Float::Right))
+        };
+        let outer = margin(3) + width + margin(1);
+        let (mut outside, taken) = edge(stack);
+        if stack.band.is_some() && taken + outside + outer > stack.width {
+            self.close_band(stack);
+            outside = edge(stack).0;
         }
-        let body = self.at(left, width, &solid);
+        let before = if s.float == Float::Left { outside } else { 0.0 };
+        let outer = outer + outside;
+        let body = self.at(before + margin(3), width, &solid);
         let code = format!("{{ {}{body}\n{} }}", self.gap(top, false), self.gap(bottom, false));
         if stack.band.is_none() {
             stack.band = Some(Band {
@@ -627,20 +654,4 @@ impl Emitter<'_> {
         let body = self.at(x, width, &solid);
         Some(format!("{{ {}{body}\n{} }}", self.gap(above, false), self.gap(below, false)))
     }
-}
-
-/// Whether a block draws nothing and only positions its children.
-pub(super) fn is_transparent(s: &Style) -> bool {
-    !s.background.visible()
-        && s.border.iter().all(|b| b.used() == 0.0)
-        && s.padding.iter().all(|p| *p == Len::ZERO)
-        && s.height.and_then(Len::fixed).is_none()
-        && s.min_height.and_then(Len::fixed).is_none_or(|h| h == 0.0)
-        && !s.clip
-        && s.position == Position::Static
-        && s.opacity > 0.0
-        && s.visible
-        && !s.break_inside_avoid
-        && s.translate == (Len::ZERO, Len::ZERO)
-        && s.shadow.is_none()
 }

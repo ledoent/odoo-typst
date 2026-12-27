@@ -179,28 +179,33 @@ pub struct Placed {
     pub rowspan: usize,
 }
 
-/// Put cells on a grid from their spans, given as `(colspan, rowspan)` per row.
+/// Put cells on a grid from their spans, given as `(colspan, rowspan)` per row. `ends` says
+/// for each row before which one its group ends: no cell reaches further down.
 /// Also says how many columns of the source each column of the grid stands for.
 ///
 /// Columns no cell starts or ends at are joined, so the `colspan="99"` Odoo uses for
 /// note lines adds one empty column at most.
-pub fn place(rows: &[Vec<(usize, usize)>]) -> (Vec<Placed>, Vec<usize>) {
+pub fn place(rows: &[Vec<(usize, usize)>], ends: &[usize]) -> (Vec<Placed>, Vec<usize>) {
     let mut taken: HashMap<usize, usize> = HashMap::new(); // column -> first free row
     let mut placed = Vec::new();
     for (r, row) in rows.iter().enumerate() {
         let mut col = 0;
         for (c, &(colspan, rowspan)) in row.iter().enumerate() {
-            while taken.get(&col).is_some_and(|&free| free > r) {
+            let is_taken = |col| taken.get(&col).is_some_and(|&free| free > r);
+            while is_taken(col) {
                 col += 1;
             }
-            let rowspan = rowspan.min(rows.len() - r);
+            let rowspan = rowspan.min(ends[r] - r);
+            // Browsers draw a cell over one from a row above. Here it ends before that one.
+            let next = col + colspan;
+            let colspan = (col..next).find(|x| is_taken(*x)).unwrap_or(next) - col;
             placed.push(Placed { source: (r, c), row: r, col, colspan, rowspan });
             if rowspan > 1 {
                 for x in col..col + colspan {
                     taken.insert(x, r + rowspan);
                 }
             }
-            col += colspan;
+            col = next;
         }
     }
     let mut edges: Vec<usize> = placed.iter().flat_map(|p| [p.col, p.col + p.colspan]).collect();
@@ -452,24 +457,43 @@ mod tests {
         assert!(preferred(&[col(10.0, 50.0, Spec::Percent(100.0)), col(5.0, 20.0, Spec::Auto)]).1 > 1e5);
     }
 
+    /// `place`, with all rows in one group.
+    fn placed(rows: &[Vec<(usize, usize)>]) -> (Vec<Placed>, Vec<usize>) {
+        place(rows, &vec![rows.len(); rows.len()])
+    }
+
     #[test]
     fn a_wide_colspan_in_any_row_does_not_invent_columns() {
         // First row spans; the April version counted columns from it and failed.
-        let (cells, joined) = place(&[vec![(3, 1)], vec![(1, 1), (1, 1), (1, 1)]]);
+        let (cells, joined) = placed(&[vec![(3, 1)], vec![(1, 1), (1, 1), (1, 1)]]);
         assert_eq!((joined, cells[0].colspan), (vec![1, 1, 1], 3));
-        let (cells, joined) = place(&[vec![(1, 1), (1, 1)], vec![(99, 1)]]);
+        let (cells, joined) = placed(&[vec![(1, 1), (1, 1)], vec![(99, 1)]]);
         assert_eq!((joined, cells[2].colspan), (vec![1, 1, 97], 3));
-        let (cells, joined) = place(&[vec![(2, 1)]]);
+        let (cells, joined) = placed(&[vec![(2, 1)]]);
         assert_eq!((joined, cells[0].colspan), (vec![2], 1));
     }
 
     #[test]
     fn rowspans_push_later_cells_aside() {
-        let (cells, joined) = place(&[vec![(1, 2), (1, 1)], vec![(1, 1)]]);
+        let (cells, joined) = placed(&[vec![(1, 2), (1, 1)], vec![(1, 1)]]);
         assert_eq!(joined.len(), 2);
         assert_eq!((cells[2].row, cells[2].col), (1, 1));
         // A rowspan past the end is cut off.
-        assert_eq!(place(&[vec![(1, 5)]]).0[0].rowspan, 1);
+        assert_eq!(placed(&[vec![(1, 5)]]).0[0].rowspan, 1);
+    }
+
+    #[test]
+    fn rowspans_end_with_their_group() {
+        let rows = [vec![(1, 5), (1, 1)], vec![(1, 1), (1, 1)]];
+        let (cells, joined) = place(&rows, &[1, 2]);
+        assert_eq!((cells[0].rowspan, cells[2].col, joined.len()), (1, 0, 2));
+    }
+
+    #[test]
+    fn cells_never_overlap() {
+        // The second row's cell would run into the one that hangs down in the middle.
+        let (cells, _) = placed(&[vec![(1, 1), (1, 2), (1, 1)], vec![(3, 1)]]);
+        assert_eq!((cells[3].col, cells[3].colspan), (0, 1));
     }
 
     fn span(count: usize, min: f32, max: f32, spec: Spec) -> Span {

@@ -61,8 +61,7 @@ async fn main() -> Result<()> {
             return Ok(std::fs::write(out, rendered.pdf)?);
         }
         ["source", request] => {
-            let (mut assets, mut warnings) = Default::default();
-            print!("{}", renderer()?.source(&read_request(request)?, 1, &mut assets, &mut warnings)?);
+            print!("{}", renderer()?.program(&read_request(request)?)?);
             return Ok(());
         }
         _ => {

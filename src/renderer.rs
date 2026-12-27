@@ -24,6 +24,10 @@ use crate::types::RenderRequest;
 /// Compiled stylesheets kept between requests. Odoo has two per report layout.
 const MAX_SHEETS: usize = 32;
 
+/// How many boxes may be in each other. Typst has a limit of its own, which depends on what
+/// boxes they are, so a document that goes over it is tried again with fewer.
+const MAX_BOXES: [usize; 4] = [20, 12, 8, 5];
+
 /// More pages than this, and nothing of the print is kept in memory.
 const LONG: usize = 5;
 
@@ -85,14 +89,23 @@ impl Renderer {
     pub fn layout(&self, req: &RenderRequest) -> Result<Layout> {
         // Page numbers sit in boxes as wide as they are, and how many digits that is
         // only shows once the pages are laid out. Most documents have under ten.
-        let mut digits = 1;
+        let (mut digits, mut tries) = (1, 0);
         loop {
             let mut assets = Assets::default();
             let mut warnings = Warnings::default();
-            let source = self.source(req, digits, &mut assets, &mut warnings)?;
+            let source = self.source(req, digits, MAX_BOXES[tries], &mut assets, &mut warnings)?;
             let world = ReportWorld::new(self, source, assets);
-            let document =
-                typst::compile::<PagedDocument>(&world).output.map_err(|e| describe("layout", &e))?;
+            let document = match typst::compile::<PagedDocument>(&world).output {
+                Ok(document) => document,
+                Err(errors) => {
+                    tries += 1;
+                    let too_deep = errors.iter().any(|e| e.message.contains("depth exceeded"));
+                    if too_deep && tries < MAX_BOXES.len() {
+                        continue;
+                    }
+                    return Err(describe("layout", &errors));
+                }
+            };
             let pages = page_counts(&document, req.documents.len())?;
             let needed = pages.iter().max().map_or(1, |n| n.to_string().len());
             if needed <= digits {
@@ -102,11 +115,18 @@ impl Renderer {
         }
     }
 
-    /// The Typst program for a request, with room for `digits` in page numbers.
-    pub fn source(
+    /// The Typst program for a request, to see what becomes of a report.
+    pub fn program(&self, req: &RenderRequest) -> Result<String> {
+        self.source(req, 1, MAX_BOXES[0], &mut Assets::default(), &mut Warnings::default())
+    }
+
+    /// The Typst program for a request, with room for `digits` in page numbers and no more
+    /// than `max_boxes` in each other.
+    fn source(
         &self,
         req: &RenderRequest,
         digits: usize,
+        max_boxes: usize,
         assets: &mut Assets,
         warnings: &mut Warnings,
     ) -> Result<String> {
@@ -114,20 +134,24 @@ impl Renderer {
             bail!("nothing to render: the request has no documents");
         }
         let page = odoo::page(&req.paperformat).map_err(|e| anyhow!(e))?;
-        let sheets = |address: &str| req.stylesheets.get(address).map(|css| self.sheet(css));
-        let faces = Faces::new(&self.fonts);
+        let sheets: HashMap<&str, _> =
+            req.stylesheets.iter().map(|(address, css)| (address.as_str(), self.sheet(css))).collect();
+        let sheet = |address: &str| sheets.get(address).cloned();
+        let faces =
+            Faces::new(&self.fonts, sheets.values().flat_map(|s| s.font_faces.clone()).collect());
         let mut emitter = Emitter::new(&faces, page.scale as f32, digits);
         let mut pages = String::new();
         let height = (page.height - page.top - page.bottom) / page.scale;
         let size = (page.viewport as f32, height as f32);
         for (index, doc) in req.documents.iter().enumerate() {
-            let mut code = |html: &str| {
-                let root = boxes::build(html, &sheets, assets, warnings);
+            // Odoo's script that fills in page numbers only runs in headers and footers.
+            let mut code = |html: &str, numbers: bool| {
+                let root = boxes::build(html, numbers, max_boxes, &sheet, assets, warnings);
                 emitter.document(&root, size, index, page.shrink)
             };
-            let header = doc.header.as_deref().map(&mut code);
-            let footer = doc.footer.as_deref().map(&mut code);
-            let body = code(&doc.body);
+            let header = doc.header.as_deref().map(|html| code(html, true));
+            let footer = doc.footer.as_deref().map(|html| code(html, true));
+            let body = code(&doc.body, false);
             write_document(&mut pages, index, &page, req, header, footer, &body);
         }
         Ok(format!("{PRELUDE}{}{pages}", emitter.definitions()))

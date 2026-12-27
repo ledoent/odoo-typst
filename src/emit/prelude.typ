@@ -77,11 +77,12 @@
   if below > 0pt { v(below) }
 }
 // Floats, and the blocks after them: each block is narrow while it starts beside
-// the floats and wide once past them. `items` holds (gap, narrow, wide).
+// the floats and wide once past them. `items` holds (gap, narrow, wide), with `false` instead of
+// `narrow` for one that has to go below the floats.
 #let beside(widths, left, right, items) = context {
   let height = calc.max(measure(left).height, measure(right).height)
   let (y, n) = (0pt, 0)
-  while n < items.len() and y + items.at(n).at(0) < height {
+  while n < items.len() and items.at(n).at(1) != false and y + items.at(n).at(0) < height {
     y += items.at(n).at(0) + measure(items.at(n).at(1)).height
     n += 1
   }

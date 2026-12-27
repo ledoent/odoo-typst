@@ -18,7 +18,8 @@ axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 
 scraper = { version = "0.29", default-features = false }
-# These two must stay on the versions scraper uses: their types cross its API.
+# These must stay on the versions scraper uses: their types cross its API.
+ego-tree = "0.11"
 selectors = "0.41"
 cssparser = "0.38"
 csscolorparser = "0.7"

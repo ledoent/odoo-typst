@@ -16,7 +16,7 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
     let range = 16u16.checked_shl(power.into())?;
 
     let mut out = data.get(4..8)?.to_vec();
-    for value in [count, range, power, (count * 16).checked_sub(range)?] {
+    for value in [count, range, power, count.checked_mul(16)?.checked_sub(range)?] {
         out.extend(value.to_be_bytes());
     }
     let mut tables = Vec::new();
