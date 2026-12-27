@@ -23,47 +23,25 @@ impl Emitter<'_> {
                 let (left, right) = (margin(3), margin(1));
                 let fixed = left.unwrap_or(0.0) + right.unwrap_or(0.0);
                 let w = self.fit(kid, width, (width - fixed).max(0.0));
-                // Auto margins are settled against the whole row, sibling or not.
-                let spare = (width - w - fixed).max(0.0);
+                // Auto margins are settled against the whole row, whatever stands next to it,
+                // and a box without a width has none.
+                let sized = kid.style.width.is_some();
+                let spare = if sized { (width - w - fixed).max(0.0) } else { 0.0 };
                 let (left, right) = match (left, right) {
                     (None, None) => ((spare / 2.0).trunc(), (spare / 2.0).trunc()),
                     (None, Some(r)) => (spare, r),
                     (Some(l), None) => (l, spare),
                     (Some(l), Some(r)) => (l, r),
                 };
-                Slot { left, width: w, right, min: self.intrinsic(kid).0, flex: kid.style.box_flex }
+                let min = kid.style.min_width.map_or(0.0, |m| m.resolve(width));
+                Slot { left, width: w, right, min, flex: kid.style.box_flex }
             })
             .collect();
-        // An auto margin next to siblings only gets what they leave.
-        let used = |slots: &[Slot]| slots.iter().map(|s| s.left + s.width + s.right).sum::<f32>();
-        for (slot, kid) in slots.iter_mut().zip(kids) {
-            if kids.len() > 1 {
-                if kid.style.margin[3].is_none() {
-                    slot.left = 0.0;
-                }
-                if kid.style.margin[1].is_none() {
-                    slot.right = 0.0;
-                }
-            }
-        }
-        let mut remaining = width - used(&slots);
-        let autos: usize =
-            kids.iter().map(|k| [1, 3].iter().filter(|&&i| k.style.margin[i].is_none()).count()).sum();
-        if kids.len() > 1 && autos > 0 && remaining > 0.0 {
-            let share = (remaining / autos as f32).trunc();
-            for (slot, kid) in slots.iter_mut().zip(kids) {
-                if kid.style.margin[3].is_none() {
-                    slot.left = share;
-                }
-                if kid.style.margin[1].is_none() {
-                    slot.right = share;
-                }
-            }
-            remaining = 0.0;
-        }
 
-        // Growing adds an equal share per unit of flex to each width; shrinking
-        // takes it away, down to the content's minimum.
+        // Growing adds an equal share per unit of flex to each width. Shrinking takes it
+        // away, down to `min-width`, even if the content needs more.
+        let used = |slots: &[Slot]| slots.iter().map(|s| s.left + s.width + s.right).sum::<f32>();
+        let mut remaining = width - used(&slots);
         for _ in 0..kids.len() {
             let can = |s: &Slot| s.flex > 0.0 && (remaining > 0.0 || s.width > s.min);
             let total: f32 = slots.iter().filter(|s| can(s)).map(|s| s.flex).sum();
@@ -71,12 +49,8 @@ impl Emitter<'_> {
                 break;
             }
             let per_unit = remaining / total;
-            for slot in slots.iter_mut().filter(|s| s.flex > 0.0) {
-                if remaining < 0.0 && slot.width <= slot.min {
-                    continue;
-                }
-                let target = slot.width + per_unit * slot.flex;
-                slot.width = if per_unit < 0.0 { target.max(slot.min) } else { target };
+            for slot in slots.iter_mut().filter(|s| can(s)) {
+                slot.width = (slot.width + per_unit * slot.flex).max(slot.min);
             }
             remaining = width - used(&slots);
         }

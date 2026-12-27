@@ -105,6 +105,43 @@ fn a_flex_row_of_equal_columns() {
 }
 
 #[test]
+fn where_flex_children_go() {
+    let css = ".f{display:-webkit-box}.f>div{width:50px}.v{-webkit-box-orient:vertical}";
+    let places = |class: &str, style: &str, child: &str| {
+        let html = format!(
+            "<div class='{class}' style='{style}'><div style='{child}'>One</div><div style='{child}'>Two</div></div>"
+        );
+        let out = render(&html, css);
+        [out.find("One").x.round(), out.find("Two").x.round()]
+    };
+    let one = render("One", "").find("One").right.round();
+    for (style, child, expected) in [
+        ("", "", [0.0, 50.0]),
+        ("-webkit-box-pack:center", "", [150.0, 200.0]),
+        ("-webkit-box-pack:end", "", [300.0, 350.0]),
+        ("-webkit-box-pack:justify", "", [0.0, 350.0]),
+        // Auto margins are settled against the whole row, whatever stands next to it.
+        ("", "margin:0 auto", [175.0, 575.0]),
+        ("", "margin-left:auto;width:auto", [0.0, one]),
+        // Too wide, so they shrink, down to `min-width`.
+        ("", "width:300px;-webkit-box-flex:1", [0.0, 200.0]),
+        ("", "width:300px;-webkit-box-flex:1;min-width:250px", [0.0, 250.0]),
+    ] {
+        assert_eq!(places("f", style, child), expected, "{style} {child}");
+    }
+    for (align, x) in [("start", 0.0), ("center", 175.0), ("end", 350.0)] {
+        assert_eq!(places("f v", &format!("-webkit-box-align:{align}"), ""), [x, x], "{align}");
+    }
+    for (align, below) in [("start", 0.0), ("center", 40.0), ("end", 80.0)] {
+        let html = format!(
+            "<div class='f' style='-webkit-box-align:{align}'><div style='height:100px'>One</div><div>Two</div></div>"
+        );
+        let out = render(&html, css);
+        assert_eq!((out.find("Two").y - out.find("One").y).round(), below, "{align}");
+    }
+}
+
+#[test]
 fn an_auto_margin_pushes_a_column_right() {
     let css = ".row{display:-webkit-box}.c5{width:41.66666667%}.ms{margin-left:auto}";
     let out = render("<div class='row'><div class='c5 ms'>Address</div></div>", css);
